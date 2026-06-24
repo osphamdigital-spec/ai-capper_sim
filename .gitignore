@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.venv/
+.env
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Data outputs (tracked dirs, excluded files)
+data/**/*.json
+data/**/*.txt
+data/**/*.csv
+daily/**/*.json
+daily/**/*.txt
+daily/**/*.csv
+picks/**/*.json
+picks/**/*.txt
+picks/**/*.csv
+results/**/*.json
+results/**/*.txt
+results/**/*.csv
+
+# OS
+.DS_Store
+Thumbs.db
