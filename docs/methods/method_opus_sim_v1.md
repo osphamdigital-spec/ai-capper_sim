@@ -163,3 +163,9 @@ Additional totals-specific guard: because dispersion is driven largely by total-
 ### Over/Under asymmetry
 
 I apply a mild structural lean toward the **Under** in pitcher-friendly environments and toward the **Over** in hitter-friendly ones only through the scenario run values themselves (Section 2) — never as a separate post-hoc nudge to the totals edge. The totals gate reads the mean the scenarios produce and nothing else.
+## MACHINE-READABLE GATE (Layer B / run_picks.py)
+<!-- ML edge in percentage points; totals edge in raw runs (mean_total - line).
+     Base edge cutoffs only; secondary conditions (FLB, consensus/sweep, price
+     ceilings, weather/key-number rules) are not yet executed by run_picks.py. -->
+GATE_ML: 3u>=7.5 1u>=4.5 lean>=2.5
+GATE_TOTALS: 3u>=1.3 1u>=0.8 lean>=0.5

@@ -43,3 +43,23 @@ UmpScorecards API (/api/umpires) after resolving the umpire name and writes
 called_strike_rate and called_strike_z_score into the umpire block. League baseline:
 avg=0.1385, std=0.0095 (2022-2024). z>0 = bigger zone (pitcher-friendly); z<0 = smaller zone.
 Fails silently if UmpScorecards is unreachable — name/status preserved either way.
+
+**2026-06-25** | discovered build step 5 (run_picks.py)
+The O/U line number lives at odds.current_snapshot.total.line (fallback
+opening_snapshot.total.line), NOT at odds.best_available.total.over.price — that field holds
+the American price (e.g. 102) for the best Over, not the line (e.g. 7.5). best_available.total
+has prices only, no line. Any code needing the totals line must read it from the snapshot.
+run_picks.py and build_prompt.py both do this.
+
+**2026-06-25** | build step 5 (run_picks.py) — gate convention
+run_picks.py executes each model's gate via a machine-readable line appended to its method doc:
+  GATE_ML: 3u>=X 1u>=Y lean>=Z        (edge in PERCENTAGE POINTS)
+  GATE_TOTALS: 3u>=A 1u>=B lean>=C     (edge in RAW RUNS, mean_total - line)
+Prose gates are never auto-parsed (mis-staking risk); if the structured line is absent the
+fallback universal gate applies (ML 7/4/1.5, totals 1.5/1.0/0.5) and gate_used="fallback".
+LIMITATION: the structured line encodes BASE edge cutoffs only. Secondary conditions in the
+method docs — FLB deductions, consensus/sweep upgrades, model_p floors, price ceilings,
+key-number and weather downgrades — are NOT yet executed by run_picks. Two unit conversions
+baked into the appended lines: kimi bets no 3u totals (encoded 3u>=99, unreachable); grok
+defines totals edge as % of line, converted to raw runs at a nominal 8.5 line (6.5/3.8/2.2%
+-> 0.55/0.32/0.19 runs).

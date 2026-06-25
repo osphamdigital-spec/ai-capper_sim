@@ -49,6 +49,11 @@ File: `docs/methods/method_{model}_sim_v1.md`
 - dispersion_verdict demotes only (CAP → max 1u, PASS → kill)
 - Best bet = highest-conviction 3u play; else logged skip
 
+**Best bet scope (Option B):** run_picks.py is a separate process from the watcher and has
+no cluster map, so "best bet" is designated as the single largest-edge 3u play **per sport+date**
+(not per cluster). Recomputed on every pick append; exactly one row in picks.json carries
+best_bet=true. Grading must read it as a per-date designation.
+
 ## HOW A PICK IS MADE (Plain)
 
 1. Model writes N weighted scenarios:

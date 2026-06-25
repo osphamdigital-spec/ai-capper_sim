@@ -31,3 +31,9 @@ The verdict is emitted once per game and applies to both sides and totals.
 **TOTALS**  
 Compute mean_total = weighted average of all scenario total_runs.  
 Stake decision uses the same edge thresholds as sides but substitutes |mean_total − market_OU| / market_OU for the probability edge. Thresholds and units map identically: ≥ 6.5 % → 3u, 3.8–6.5 % → 1u, 2.2–3.8 % → LEAN, < 2.2 % → PASS. Dispersion verdict is applied unchanged.
+## MACHINE-READABLE GATE (Layer B / run_picks.py)
+<!-- ML edge in percentage points; totals edge in raw runs (mean_total - line).
+     Base edge cutoffs only; secondary conditions (FLB, consensus/sweep, price
+     ceilings, weather/key-number rules) are not yet executed by run_picks.py. -->
+GATE_ML: 3u>=6.5 1u>=3.8 lean>=2.2
+GATE_TOTALS: 3u>=0.55 1u>=0.32 lean>=0.19

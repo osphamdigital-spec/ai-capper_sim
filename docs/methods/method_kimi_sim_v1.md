@@ -120,3 +120,9 @@ The engine must output:
 - One global string field `dispersion_verdict` with value `"OK"`, `"CAP"`, or `"PASS"`.  
 - `weight` values must sum to 1.000 (±0.001).  
 - Ties in `winner_flag_team_a` are resolved by the deterministic home-team +0.01 rule in Section 2.
+## MACHINE-READABLE GATE (Layer B / run_picks.py)
+<!-- ML edge in percentage points; totals edge in raw runs (mean_total - line).
+     Base edge cutoffs only; secondary conditions (FLB, consensus/sweep, price
+     ceilings, weather/key-number rules) are not yet executed by run_picks.py. -->
+GATE_ML: 3u>=8.0 1u>=4.5 lean>=2.5
+GATE_TOTALS: 3u>=99 1u>=0.70 lean>=0.40

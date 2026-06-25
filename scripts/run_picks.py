@@ -1,0 +1,1012 @@
+#!/usr/bin/env python
+"""
+scripts/run_picks.py  --  parser / runner (build step 5 of 7)
+
+A SEPARATE process from the watcher (Option B architecture). It watches
+daily/{sport}/{date}/ for {model}_prompt.txt files the watcher has assembled,
+calls each model's API, parses the scenario JSON, runs Layer B math
+deterministically, applies the model's own gate (or a fallback), obeys the
+model's dispersion_verdict, and appends the resulting pick to picks.json.
+
+This script NEVER modifies the watcher's files (_fired.json, games.json lineups).
+It owns its own ledger: daily/{sport}/{date}/_processed.json.
+
+Layer B principle (see docs/CLAUDE.md): the model emits raw scenarios only.
+ALL aggregates (model_p, mean_total, total_sd) are computed here in code.
+The model never does math in prose.
+
+Usage:
+    py -3.12 scripts/run_picks.py --date 2026-06-24
+    py -3.12 scripts/run_picks.py --date 2026-06-24 --model kimi
+    py -3.12 scripts/run_picks.py --date 2026-06-24 --dry-run
+    py -3.12 scripts/run_picks.py --date 2026-06-24 --poll-interval 30
+
+Reads:
+    daily/{sport}/{date}/{game_id}/{model}_prompt.txt   (assembled by watcher)
+    data/{sport}/{date}/games.json                      (odds for edge math)
+    docs/methods/method_{model}_sim_v1.md               (gate thresholds)
+    docs/SCHEMA_CONTRACT.md                             (validation reference)
+
+Writes:
+    picks/{sport}/{date}/picks.json                     (append; atomic)
+    daily/{sport}/{date}/{game_id}/{model}_raw.txt      (raw response; always)
+    daily/{sport}/{date}/_processed.json                (dedup ledger; atomic)
+"""
+
+import argparse
+import json
+import math
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Project paths + .env load
+# ---------------------------------------------------------------------------
+PROJECT_ROOT = Path(__file__).parent.parent
+SCRIPTS_DIR  = Path(__file__).parent
+ENV_FILE     = PROJECT_ROOT / ".env"
+
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(ENV_FILE)
+except Exception:
+    # dotenv is only needed for live API calls; dry-run from saved raw works without it
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+# Weight-sum tolerance band -- scenarios whose weights sum outside this fail validation.
+WEIGHT_SUM_MIN = 0.95
+WEIGHT_SUM_MAX = 1.05
+
+# Fallback universal gate (used when a model's prose gate cannot be parsed).
+# Keys are lower-bound cutoffs in percentage points (ML) / runs (totals).
+FALLBACK_GATE_ML = {
+    "3u":   7.0,    # edge >= 7.0  -> 3u
+    "1u":   4.0,    # 4.0 - 6.9    -> 1u
+    "LEAN": 1.5,    # 1.5 - 3.9    -> LEAN
+    # below 1.5     -> PASS
+}
+FALLBACK_GATE_TOTALS = {
+    "3u":   1.5,    # edge >= 1.5  -> 3u
+    "1u":   1.0,    # 1.0 - 1.49   -> 1u
+    "LEAN": 0.5,    # 0.5 - 0.99   -> LEAN
+    # below 0.5     -> PASS
+}
+
+# Exit after this many consecutive poll cycles with no unprocessed prompt files.
+IDLE_CYCLES_BEFORE_EXIT = 5
+
+
+def _env(key, fallback=None):
+    """Read an env var (loaded from .env) with an optional fallback default."""
+    import os
+    return os.getenv(key, fallback)
+
+
+def now_utc_iso() -> str:
+    """Current UTC time as an ISO-8601 'Z' string."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------------------
+# Atomic file I/O  (write temp -> rename; same crash-safe pattern as _fired.json)
+# ---------------------------------------------------------------------------
+
+def save_json_atomic(path: Path, doc) -> None:
+    """Write JSON atomically: temp file then os.replace (atomic on same FS)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+# ---------------------------------------------------------------------------
+# _processed.json  -- dedup ledger owned by this runner
+# ---------------------------------------------------------------------------
+
+def load_processed(path: Path) -> dict:
+    """
+    Load the processed ledger. Returns:
+      {"processed": ["game_id:model", ...], "failed": ["game_id:model", ...]}
+    Both lists keep the runner idempotent across restarts.
+    """
+    if not path.exists():
+        return {"processed": [], "failed": []}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc.setdefault("processed", [])
+        doc.setdefault("failed", [])
+        return doc
+    except Exception:
+        # Corrupt ledger -> start fresh rather than crash
+        return {"processed": [], "failed": []}
+
+
+def pkey(game_id: str, model: str) -> str:
+    """Stable ledger key for one game+model pair."""
+    return f"{game_id}:{model}"
+
+
+def mark_processed(path: Path, doc: dict, game_id: str, model: str) -> None:
+    """Record a game+model as successfully processed; persist atomically."""
+    k = pkey(game_id, model)
+    if k not in doc["processed"]:
+        doc["processed"].append(k)
+    save_json_atomic(path, doc)
+
+
+def mark_failed(path: Path, doc: dict, game_id: str, model: str) -> None:
+    """Record a game+model as failed (parse/API). Persist atomically.
+
+    A failed entry is NOT retried automatically -- failures here are
+    deterministic (malformed JSON, missing odds). Remove it from _processed.json
+    by hand to force a retry.
+    """
+    k = pkey(game_id, model)
+    if k not in doc["failed"]:
+        doc["failed"].append(k)
+    save_json_atomic(path, doc)
+
+
+def is_done(doc: dict, game_id: str, model: str) -> bool:
+    """True if this pair has already succeeded or failed (so we skip it)."""
+    k = pkey(game_id, model)
+    return k in doc["processed"] or k in doc["failed"]
+
+
+# ---------------------------------------------------------------------------
+# Prompt file parsing -- recover (system, user) from the watcher's audit file
+# ---------------------------------------------------------------------------
+
+# build_prompt.py writes the audit file in this exact shape:
+#   === SYSTEM PROMPT ===
+#   <system>
+#   === USER PROMPT ===
+#   <user>
+#   === ASSEMBLED AT <ts> ===
+def read_prompt_file(path: Path) -> tuple:
+    """
+    Parse a {model}_prompt.txt audit file back into (system_prompt, user_prompt).
+    Raises ValueError if the markers are missing.
+    """
+    text = path.read_text(encoding="utf-8")
+
+    sys_marker  = "=== SYSTEM PROMPT ==="
+    user_marker = "=== USER PROMPT ==="
+    end_marker  = "=== ASSEMBLED AT"
+
+    if sys_marker not in text or user_marker not in text:
+        raise ValueError("prompt file missing SYSTEM/USER markers")
+
+    # Slice out the system block (between sys_marker and user_marker)
+    after_sys   = text.split(sys_marker, 1)[1]
+    system_part, user_and_rest = after_sys.split(user_marker, 1)
+
+    # Strip the trailing "=== ASSEMBLED AT ... ===" footer from the user block
+    user_part = user_and_rest.split(end_marker, 1)[0]
+
+    return system_part.strip(), user_part.strip()
+
+
+# ---------------------------------------------------------------------------
+# Model API dispatch  (mirrors author_methods.py configs, but sends system+user)
+# ---------------------------------------------------------------------------
+# web search is OFF for all models -- no tools are ever passed.
+
+def _call_openai_compat_su(base_url, api_key_env, model_id, system, user,
+                           max_tokens, use_completion_tokens=False, extra_body=None):
+    """OpenAI-compatible chat call with separate system + user messages."""
+    import os
+    from openai import OpenAI
+    key = os.getenv(api_key_env)
+    if not key:
+        raise ValueError(f"Missing env var {api_key_env}")
+    client_kwargs = {"api_key": key}
+    if base_url:
+        client_kwargs["base_url"] = base_url
+    client = OpenAI(**client_kwargs)
+
+    kwargs = dict(
+        model=model_id,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user",   "content": user},
+        ],
+    )
+    if use_completion_tokens:
+        kwargs["max_completion_tokens"] = max_tokens
+    else:
+        kwargs["max_tokens"] = max_tokens
+    if extra_body:
+        kwargs["extra_body"] = extra_body
+
+    resp = client.chat.completions.create(**kwargs)
+    text = resp.choices[0].message.content
+    if not text or not text.strip():
+        finish = resp.choices[0].finish_reason
+        raise ValueError(f"Empty response (finish_reason={finish})")
+    return text
+
+
+def _call_anthropic_su(model_id, system, user, max_tokens):
+    """Anthropic call -- system is a top-level param, user is the message."""
+    import os
+    import anthropic
+    key = os.getenv("CLAUDE_API_KEY") or os.getenv("ANTHROPIC_API_KEY")
+    if not key:
+        raise ValueError("Missing env var CLAUDE_API_KEY or ANTHROPIC_API_KEY")
+    client = anthropic.Anthropic(api_key=key)
+    msg = client.messages.create(
+        model=model_id,
+        max_tokens=max_tokens,
+        system=system,
+        messages=[{"role": "user", "content": user}],
+    )
+    return msg.content[0].text
+
+
+def _call_kimi_su(system, user):
+    """Kimi (Moonshot) streaming call with system + user. Thinking disabled."""
+    import os
+    from openai import OpenAI
+    key = os.getenv("MOONSHOT_API_KEY")
+    if not key:
+        raise ValueError("Missing env var MOONSHOT_API_KEY")
+    model_id = _env("KIMI_MODEL", "kimi-k2.6")
+    client = OpenAI(api_key=key, base_url="https://api.moonshot.ai/v1")
+    chunks = []
+    stream = client.chat.completions.create(
+        model=model_id,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user",   "content": user},
+        ],
+        max_tokens=64000,
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    for chunk in stream:
+        if chunk.choices:
+            delta = chunk.choices[0].delta
+            if getattr(delta, "content", None):
+                chunks.append(delta.content)
+    text = "".join(chunks).strip()
+    if not text:
+        raise ValueError("Empty content field (reasoning may have consumed budget)")
+    return text
+
+
+def dispatch_model(model: str, system: str, user: str) -> str:
+    """
+    Route to the correct API by model name. Returns the raw response text.
+    Model ids and endpoints mirror author_methods.py exactly.
+    """
+    if model == "kimi":
+        return _call_kimi_su(system, user)
+
+    if model == "chatgpt":
+        return _call_openai_compat_su(
+            base_url=None, api_key_env="OPENAI_API_KEY",
+            model_id=_env("CHATGPT_MODEL", "gpt-4o"),
+            system=system, user=user,
+            max_tokens=16000, use_completion_tokens=True,
+        )
+
+    if model == "opus":
+        return _call_anthropic_su("claude-opus-4-8", system, user, max_tokens=16000)
+
+    if model == "gemini":
+        return _call_openai_compat_su(
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            api_key_env="GEMINI_API_KEY",
+            model_id=_env("GEMINI_MODEL", "gemini-3.5-flash"),
+            system=system, user=user, max_tokens=16000,
+        )
+
+    if model == "deepseek":
+        return _call_openai_compat_su(
+            base_url="https://api.deepseek.com", api_key_env="DEEPSEEK_API_KEY",
+            model_id=_env("DEEPSEEK_MODEL", "deepseek-v4-pro"),
+            system=system, user=user, max_tokens=32000,
+        )
+
+    if model == "qwen":
+        return _call_openai_compat_su(
+            base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+            api_key_env="DASHSCOPE_API_KEY",
+            model_id=_env("QWEN_MODEL", "qwen3.7-max"),
+            system=system, user=user, max_tokens=16000,
+            extra_body={"enable_thinking": True},
+        )
+
+    if model == "grok":
+        return _call_openai_compat_su(
+            base_url="https://api.x.ai/v1", api_key_env="XAI_API_KEY",
+            model_id=_env("GROK_MODEL", "grok-4.3"),
+            system=system, user=user, max_tokens=16000,
+        )
+
+    # glm: not yet configured in .env -- raise a clear error if ever requested
+    raise ValueError(f"No API dispatch configured for model '{model}'")
+
+
+# ---------------------------------------------------------------------------
+# Scenario JSON extraction + contract validation
+# ---------------------------------------------------------------------------
+
+def extract_scenario_json(text: str) -> dict:
+    """
+    Pull the scenario JSON object out of a model response.
+
+    Strategy: prefer the LAST fenced ```json ... ``` block (models are told to
+    end with one). Fall back to the last balanced {...} object containing the
+    word "scenarios". Raises ValueError if nothing parseable is found.
+    """
+    # 1) Look for fenced json blocks
+    fences = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
+    candidates = list(fences)
+
+    # 2) Fall back to any top-level object mentioning "scenarios"
+    if not candidates:
+        # Greedy-ish scan for the outermost brace span containing "scenarios"
+        idx = text.rfind("scenarios")
+        if idx != -1:
+            start = text.rfind("{", 0, idx)
+            if start != -1:
+                depth = 0
+                for j in range(start, len(text)):
+                    if text[j] == "{":
+                        depth += 1
+                    elif text[j] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            candidates.append(text[start:j + 1])
+                            break
+
+    if not candidates:
+        raise ValueError("no JSON object found in response")
+
+    # Try candidates from last to first (the final block is the intended answer)
+    last_err = None
+    for cand in reversed(candidates):
+        try:
+            return json.loads(cand)
+        except json.JSONDecodeError as e:
+            last_err = e
+            continue
+    raise ValueError(f"JSON decode failed: {last_err}")
+
+
+def validate_contract(obj: dict, expected_game_id: str) -> list:
+    """
+    Validate the parsed object against SCHEMA_CONTRACT.md.
+    Returns the scenarios list on success; raises ValueError(reason) on any
+    violation. Never patches or fabricates -- a bad response is rejected whole.
+    """
+    if not isinstance(obj, dict):
+        raise ValueError("top level is not an object")
+
+    # Required top-level keys
+    for key in ("game_id", "dispersion_verdict", "scenarios"):
+        if key not in obj:
+            raise ValueError(f"missing top-level key '{key}'")
+
+    verdict = obj["dispersion_verdict"]
+    if verdict not in ("OK", "CAP", "PASS"):
+        raise ValueError(f"dispersion_verdict '{verdict}' not in OK/CAP/PASS")
+
+    scenarios = obj["scenarios"]
+    if not isinstance(scenarios, list) or not scenarios:
+        raise ValueError("scenarios is empty or not a list")
+
+    required = ("scenario_id", "title", "weight",
+                "team_a_runs", "team_b_runs", "total_runs", "winner_flag_team_a")
+
+    weight_sum = 0.0
+    for i, s in enumerate(scenarios):
+        if not isinstance(s, dict):
+            raise ValueError(f"scenario {i} is not an object")
+        for key in required:
+            if key not in s:
+                raise ValueError(f"scenario {i} missing key '{key}'")
+
+        flag = s["winner_flag_team_a"]
+        if flag not in (0, 1):
+            raise ValueError(f"scenario {i} winner_flag_team_a={flag} not 0/1")
+
+        # Numeric fields must be numbers
+        for nk in ("weight", "team_a_runs", "team_b_runs", "total_runs"):
+            if not isinstance(s[nk], (int, float)):
+                raise ValueError(f"scenario {i} {nk} not numeric")
+
+        weight_sum += float(s["weight"])
+
+    if not (WEIGHT_SUM_MIN <= weight_sum <= WEIGHT_SUM_MAX):
+        raise ValueError(f"weights sum to {weight_sum:.4f}, outside "
+                         f"{WEIGHT_SUM_MIN}-{WEIGHT_SUM_MAX}")
+
+    # game_id mismatch is a soft note, not a hard fail (models sometimes echo
+    # the placeholder). We trust the filename's game_id downstream.
+    return scenarios
+
+
+# ---------------------------------------------------------------------------
+# Layer B math  (deterministic -- code computes ALL aggregates)
+# ---------------------------------------------------------------------------
+
+def layer_b_math(scenarios: list) -> dict:
+    """
+    Compute the deterministic aggregates from the raw scenario table.
+
+    model_p    = sum(weight * winner_flag_team_a) / weight_sum   [P(team_a wins)]
+    mean_total = sum(weight * total_runs) / weight_sum
+    total_sd   = weighted standard deviation of total_runs
+    winshare   = "N/M"  (count of team_a-win scenarios / total scenarios)
+    """
+    weight_sum = sum(float(s["weight"]) for s in scenarios)
+    if weight_sum <= 0:
+        raise ValueError("weight_sum is zero/negative")
+
+    model_p = sum(float(s["weight"]) * int(s["winner_flag_team_a"])
+                  for s in scenarios) / weight_sum
+
+    mean_total = sum(float(s["weight"]) * float(s["total_runs"])
+                     for s in scenarios) / weight_sum
+
+    # Weighted variance of total_runs, then sd
+    var = sum(float(s["weight"]) * (float(s["total_runs"]) - mean_total) ** 2
+              for s in scenarios) / weight_sum
+    total_sd = math.sqrt(var)
+
+    win_count = sum(1 for s in scenarios if int(s["winner_flag_team_a"]) == 1)
+    n = len(scenarios)
+
+    return {
+        "weight_sum": weight_sum,
+        "model_p":    model_p,
+        "mean_total": mean_total,
+        "total_sd":   total_sd,
+        "winshare":   f"{win_count}/{n}",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Odds + edge computation
+# ---------------------------------------------------------------------------
+
+def american_to_decimal(price) -> float:
+    """Convert American odds to decimal odds."""
+    p = float(price)
+    return (100.0 / abs(p) + 1.0) if p < 0 else (p / 100.0 + 1.0)
+
+
+def devig_two_way(price_a, price_b) -> float:
+    """
+    Multiplicative (proportional) devig. Returns implied P(team_a wins).
+    implied_a = decimal_b / (decimal_a + decimal_b)
+    """
+    da = american_to_decimal(price_a)
+    db = american_to_decimal(price_b)
+    return db / (da + db)
+
+
+def read_best_odds(game: dict) -> dict:
+    """
+    Pull best-available ML prices and the O/U line from a games.json game object.
+
+    ML prices: odds.best_available.moneyline.{away,home}.price
+    O/U line:  odds.current_snapshot.total.line  (best_available.total has only
+               prices, not the line number; the line lives in the snapshot).
+    Returns None values for anything missing -- caller decides how to handle.
+    """
+    odds = game.get("odds") or {}
+    ba   = odds.get("best_available") or {}
+
+    ml   = ba.get("moneyline") or {}
+    ml_away = (ml.get("away") or {}).get("price")
+    ml_home = (ml.get("home") or {}).get("price")
+
+    # O/U line from the current snapshot (most recent), fall back to opening
+    snap = odds.get("current_snapshot") or {}
+    open_snap = odds.get("opening_snapshot") or {}
+    ou_line = ((snap.get("total") or {}).get("line")
+               if (snap.get("total") or {}).get("line") is not None
+               else (open_snap.get("total") or {}).get("line"))
+
+    return {
+        "ml_away": ml_away,
+        "ml_home": ml_home,
+        "ou_line": ou_line,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Gate parsing + application
+# ---------------------------------------------------------------------------
+
+def parse_model_gate(method_doc_text: str, kind: str):
+    """
+    Best-effort extraction of a model's OWN numeric gate cutoffs.
+
+    To stay safe, this only accepts an explicit, machine-readable convention a
+    method doc may embed, e.g. a line of the form:
+        GATE_ML: 3u>=7.0 1u>=4.0 lean>=1.5
+        GATE_TOTALS: 3u>=1.5 1u>=1.0 lean>=0.5
+    Prose gates (free text) are intentionally NOT guessed -- mis-parsing a prose
+    rule would mis-stake real money. When no structured line is present this
+    returns None and the caller uses the documented fallback gate.
+
+    kind: "ml" or "totals".
+    Returns {"3u":x, "1u":y, "LEAN":z} or None.
+    """
+    tag = "GATE_ML" if kind == "ml" else "GATE_TOTALS"
+    m = re.search(rf"{tag}\s*:\s*(.+)", method_doc_text)
+    if not m:
+        return None
+    spec = m.group(1)
+    out = {}
+    for label, key in (("3u", "3u"), ("1u", "1u"), ("lean", "LEAN")):
+        mm = re.search(rf"{label}\s*>?=?\s*([0-9]+\.?[0-9]*)", spec, flags=re.IGNORECASE)
+        if mm:
+            out[key] = float(mm.group(1))
+    # Require all three cutoffs and monotonic ordering to trust it
+    if len(out) == 3 and out["3u"] >= out["1u"] >= out["LEAN"]:
+        return out
+    return None
+
+
+def apply_gate(edge: float, gate: dict) -> str:
+    """
+    Map a (non-negative) edge magnitude to a stake using lower-bound cutoffs.
+    Returns one of: "3u", "1u", "LEAN", "PASS".
+    """
+    if edge >= gate["3u"]:
+        return "3u"
+    if edge >= gate["1u"]:
+        return "1u"
+    if edge >= gate["LEAN"]:
+        return "LEAN"
+    return "PASS"
+
+
+def dispersion_demote(units: str, verdict: str) -> str:
+    """
+    Apply the model-emitted dispersion_verdict to a gate result.
+      OK   -> unchanged
+      CAP  -> 3u downgraded to 1u; 1u/LEAN/PASS unchanged
+      PASS -> killed: always PASS
+    """
+    if verdict == "PASS":
+        return "PASS"
+    if verdict == "CAP" and units == "3u":
+        return "1u"
+    return units
+
+
+# ---------------------------------------------------------------------------
+# Method doc loader (for gate parsing)
+# ---------------------------------------------------------------------------
+
+def load_method_doc_text(model: str) -> str:
+    """Read a model's method doc text, or '' if missing (forces fallback gate)."""
+    p = PROJECT_ROOT / "docs" / "methods" / f"method_{model}_sim_v1.md"
+    if not p.exists():
+        return ""
+    return p.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Pick assembly
+# ---------------------------------------------------------------------------
+
+def build_pick(game: dict, model: str, scenarios: list, verdict: str,
+               math_out: dict, odds: dict) -> dict:
+    """
+    Assemble one pick row from validated scenarios + Layer B math + odds.
+    Returns the pick dict (best_bet defaults False; set later across the slate).
+    """
+    away_abbr = (game.get("away") or {}).get("abbr")
+    home_abbr = (game.get("home") or {}).get("abbr")
+    game_id   = game.get("game_id")
+
+    model_p = math_out["model_p"]   # P(team_a == away wins)
+
+    # --- Moneyline edge ---
+    ml_away, ml_home = odds["ml_away"], odds["ml_home"]
+    implied_a = None
+    side      = None
+    ml_price  = None
+    ml_edge   = 0.0
+
+    if ml_away is not None and ml_home is not None:
+        implied_a   = devig_two_way(ml_away, ml_home)
+        team_a_edge = (model_p - implied_a) * 100.0          # pct points
+        team_b_edge = -team_a_edge                            # exact negative
+        if team_a_edge > 0:
+            side, ml_price, ml_edge = "away", ml_away, team_a_edge
+        elif team_a_edge < 0:
+            side, ml_price, ml_edge = "home", ml_home, team_b_edge
+        else:
+            side, ml_price, ml_edge = None, None, 0.0
+
+    # --- Totals edge ---
+    ou_line     = odds["ou_line"]
+    mean_total  = math_out["mean_total"]
+    totals_side = None
+    totals_edge = 0.0
+    if ou_line is not None:
+        totals_edge = mean_total - float(ou_line)            # + = over
+        if totals_edge > 0:
+            totals_side = "over"
+        elif totals_edge < 0:
+            totals_side = "under"
+
+    # --- Gates (model's own if parseable, else fallback) ---
+    doc_text  = load_method_doc_text(model)
+    ml_gate   = parse_model_gate(doc_text, "ml")
+    tot_gate  = parse_model_gate(doc_text, "totals")
+    gate_used = "model" if (ml_gate and tot_gate) else "fallback"
+    ml_gate   = ml_gate  or FALLBACK_GATE_ML
+    tot_gate  = tot_gate or FALLBACK_GATE_TOTALS
+
+    ml_units     = apply_gate(abs(ml_edge), ml_gate) if side else "PASS"
+    totals_units = apply_gate(abs(totals_edge), tot_gate) if totals_side else "PASS"
+
+    # --- Dispersion demotion (code obeys the model's verdict) ---
+    ml_units     = dispersion_demote(ml_units, verdict)
+    totals_units = dispersion_demote(totals_units, verdict)
+
+    return {
+        "ts_fired_utc":       now_utc_iso(),
+        "slate_date":         game.get("date_et"),
+        "game_id":            game_id,
+        "model":              model,
+        "away":               away_abbr,
+        "home":               home_abbr,
+        "side":               side,
+        "ml_price":           ml_price,
+        "ml_units":           ml_units,
+        "ml_edge":            round(ml_edge, 3),
+        "model_p":            round(model_p, 4),
+        "implied_p":          round(implied_a, 4) if implied_a is not None else None,
+        "winshare":           math_out["winshare"],
+        "totals_side":        totals_side,
+        "totals_line":        float(ou_line) if ou_line is not None else None,
+        "totals_units":       totals_units,
+        "totals_edge":        round(totals_edge, 3),
+        "mean_total":         round(mean_total, 3),
+        "total_sd":           round(math_out["total_sd"], 3),
+        "dispersion_verdict": verdict,
+        "best_bet":           False,
+        "gate_used":          gate_used,
+    }
+
+
+# ---------------------------------------------------------------------------
+# picks.json append + best-bet designation
+# ---------------------------------------------------------------------------
+
+def load_picks(picks_path: Path) -> list:
+    """Load existing picks.json (list of pick rows), or [] if absent."""
+    if not picks_path.exists():
+        return []
+    try:
+        return json.loads(picks_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+
+def recompute_best_bet(picks: list) -> str:
+    """
+    Designate exactly one best bet across all picks for the slate:
+    the highest-conviction 3u pick by edge magnitude (ML or totals leg).
+
+    NOTE (Option B): the runner does not track the watcher's clusters, so
+    "best bet per cluster" is implemented as one best bet per sport+date --
+    the single largest-edge 3u play. Returns a short status string for logging.
+
+    Mutates picks in place (sets best_bet flags).
+    """
+    best_idx  = None
+    best_edge = -1.0
+    for i, p in enumerate(picks):
+        # Candidate conviction = the larger 3u leg's edge, if any leg is 3u
+        cand = -1.0
+        if p.get("ml_units") == "3u":
+            cand = max(cand, abs(p.get("ml_edge") or 0.0))
+        if p.get("totals_units") == "3u":
+            cand = max(cand, abs(p.get("totals_edge") or 0.0))
+        if cand > best_edge:
+            best_edge, best_idx = cand, i
+
+    # Reset all, then set the winner (if any 3u pick exists)
+    for p in picks:
+        p["best_bet"] = False
+
+    if best_idx is None or best_edge < 0:
+        return "no best bet this cluster (no 3u picks)"
+
+    picks[best_idx]["best_bet"] = True
+    bp = picks[best_idx]
+    return f"best bet -> {bp['model']} {bp['game_id']} (edge {best_edge:.2f})"
+
+
+# ---------------------------------------------------------------------------
+# Raw response writer (always written, parse success or fail)
+# ---------------------------------------------------------------------------
+
+def write_raw(daily_dir: Path, game_id: str, model: str, text: str) -> Path:
+    """Write the raw model response to {game_id}/{model}_raw.txt (UTF-8)."""
+    out_dir = daily_dir / game_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{model}_raw.txt"
+    out_path.write_text(text or "", encoding="utf-8")
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# Discovery
+# ---------------------------------------------------------------------------
+
+def discover_prompts(daily_dir: Path, only_model: str = None) -> list:
+    """
+    Find all {game_id}/{model}_prompt.txt files under daily/{sport}/{date}/.
+    Returns list of (game_id, model, path), optionally filtered to one model.
+    """
+    found = []
+    if not daily_dir.exists():
+        return found
+    for prompt_path in daily_dir.glob("*/*_prompt.txt"):
+        game_id = prompt_path.parent.name
+        model   = prompt_path.name[:-len("_prompt.txt")]
+        if only_model and model != only_model:
+            continue
+        found.append((game_id, model, prompt_path))
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Process one prompt file end to end
+# ---------------------------------------------------------------------------
+
+def process_one(game_id: str, model: str, prompt_path: Path,
+                games_by_id: dict, daily_dir: Path, picks_path: Path,
+                processed_path: Path, processed_doc: dict,
+                dry_run: bool) -> bool:
+    """
+    Run the full pipeline for one game+model. Returns True if a pick was logged
+    (or would be, in dry-run), False on skip/fail.
+    """
+    game = games_by_id.get(game_id)
+    if not game:
+        print(f"[PARSE FAIL] {model} {game_id} -- game_id not in games.json")
+        mark_failed(processed_path, processed_doc, game_id, model)
+        return False
+
+    # --- Obtain the model response text ---
+    raw_path = daily_dir / game_id / f"{model}_raw.txt"
+
+    if dry_run:
+        # Dry-run never calls APIs. Parse a previously-saved raw response if one
+        # exists; otherwise there's nothing to compute and we just report intent.
+        if raw_path.exists():
+            response_text = raw_path.read_text(encoding="utf-8")
+            print(f"[DRY-RUN]  {model} {game_id} -- parsing saved raw "
+                  f"({len(response_text)} chars), no API call")
+        else:
+            print(f"[DRY-RUN]  {model} {game_id} -- would call API "
+                  f"(no saved raw to parse)")
+            return False
+    else:
+        # Live: read the assembled prompt, call the API, save raw ALWAYS
+        try:
+            system, user = read_prompt_file(prompt_path)
+        except Exception as e:
+            print(f"[PARSE FAIL] {model} {game_id} -- prompt file: {e}")
+            mark_failed(processed_path, processed_doc, game_id, model)
+            return False
+
+        print(f"[API CALL] {model} {game_id} -- calling API")
+        try:
+            response_text = dispatch_model(model, system, user)
+        except Exception as e:
+            print(f"[API ERROR] {model} {game_id} -- {e}")
+            # Persist whatever we know; mark failed and continue
+            write_raw(daily_dir, game_id, model, f"API ERROR: {e}")
+            mark_failed(processed_path, processed_doc, game_id, model)
+            return False
+
+        write_raw(daily_dir, game_id, model, response_text)
+        print(f"[API OK]   {model} {game_id} -- response received "
+              f"({len(response_text)} chars)")
+
+    # --- Parse + validate (Layer B contract) ---
+    try:
+        obj       = extract_scenario_json(response_text)
+        scenarios = validate_contract(obj, game_id)
+        verdict   = obj["dispersion_verdict"]
+    except Exception as e:
+        print(f"[PARSE FAIL] {model} {game_id} -- {e}")
+        if not dry_run:
+            mark_failed(processed_path, processed_doc, game_id, model)
+        return False
+
+    print(f"[PARSE OK] {model} {game_id} -- {len(scenarios)} scenarios, "
+          f"dispersion={verdict}")
+
+    # --- Layer B math ---
+    try:
+        math_out = layer_b_math(scenarios)
+    except Exception as e:
+        print(f"[PARSE FAIL] {model} {game_id} -- math: {e}")
+        if not dry_run:
+            mark_failed(processed_path, processed_doc, game_id, model)
+        return False
+
+    print(f"[MATH]     {model} {game_id} -- model_p={math_out['model_p']:.4f} "
+          f"mean_total={math_out['mean_total']:.3f} sd={math_out['total_sd']:.3f}")
+
+    # --- Edge + gate + pick assembly ---
+    odds = read_best_odds(game)
+    pick = build_pick(game, model, scenarios, verdict, math_out, odds)
+
+    # --- Log the pick line ---
+    print(f"[PICK]     {model} {game_id} -- "
+          f"ML {pick['side']} {pick['ml_units']} edge={pick['ml_edge']}% "
+          f"({pick['gate_used']} gate) | "
+          f"total {pick['totals_side']} {pick['totals_units']} "
+          f"edge={pick['totals_edge']}")
+
+    if dry_run:
+        print(f"[DRY-RUN]  {model} {game_id} -- would append pick (no write)")
+        return True
+
+    # --- Append to picks.json + recompute best bet, atomically ---
+    picks = load_picks(picks_path)
+    # Replace any prior row for this game+model (idempotent re-runs)
+    picks = [p for p in picks
+             if not (p.get("game_id") == game_id and p.get("model") == model)]
+    picks.append(pick)
+    status = recompute_best_bet(picks)
+    save_json_atomic(picks_path, picks)
+
+    if pick["best_bet"]:
+        print(f"[BEST BET] {model} {game_id} -- designated best bet")
+    print(f"           {status}")
+
+    mark_processed(processed_path, processed_doc, game_id, model)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Main poll loop
+# ---------------------------------------------------------------------------
+
+def run_picks(sport: str, date: str, only_model: str,
+              poll_secs: int, dry_run: bool) -> None:
+    daily_dir      = PROJECT_ROOT / "daily" / sport / date
+    games_path     = PROJECT_ROOT / "data"  / sport / date / "games.json"
+    picks_path     = PROJECT_ROOT / "picks" / sport / date / "picks.json"
+    processed_path = daily_dir / "_processed.json"
+
+    mode = "  *** DRY-RUN -- no API calls, no pick writes ***" if dry_run else ""
+    print(f"\n{'='*60}")
+    print(f"  RUN PICKS  {sport.upper()}  {date}")
+    print(f"  Poll: {poll_secs}s" + (f"  |  Model filter: {only_model}" if only_model else ""))
+    if mode:
+        print(mode)
+    print(f"{'='*60}\n")
+
+    # Load games.json once per cycle (odds can update; re-read each loop)
+    if not games_path.exists():
+        print(f"[WARN] games.json not found at {games_path} -- edges need it.")
+
+    processed_doc = load_processed(processed_path)
+    print(f"[STARTUP] processed={len(processed_doc['processed'])} "
+          f"failed={len(processed_doc['failed'])}\n")
+
+    idle_cycles = 0
+    tick = 0
+
+    while True:
+        tick += 1
+        ts = now_utc_iso()
+
+        # Re-load games.json each cycle (fresh odds)
+        games = []
+        if games_path.exists():
+            try:
+                games = json.loads(games_path.read_text(encoding="utf-8"))
+            except Exception as e:
+                print(f"[WARN] could not parse games.json: {e}")
+        games_by_id = {g["game_id"]: g for g in games}
+
+        # Discover prompt files
+        prompts = discover_prompts(daily_dir, only_model)
+        unprocessed = [(gid, m, p) for (gid, m, p) in prompts
+                       if not is_done(processed_doc, gid, m)]
+
+        print(f"[SCAN]     {ts} -- {len(prompts)} prompt files found, "
+              f"{len(unprocessed)} unprocessed")
+
+        if not unprocessed:
+            idle_cycles += 1
+            if idle_cycles >= IDLE_CYCLES_BEFORE_EXIT:
+                print(f"\n{'='*60}")
+                print(f"  RUN PICKS COMPLETE  {sport.upper()}  {date}")
+                print(f"  Processed: {len(processed_doc['processed'])}  "
+                      f"Failed: {len(processed_doc['failed'])}")
+                print(f"  ({IDLE_CYCLES_BEFORE_EXIT} idle cycles, no new prompts)")
+                print(f"{'='*60}\n")
+                return
+            # In dry-run we don't want to spin 5x on the same empty set -- exit faster
+            if dry_run:
+                print(f"  [DRY-RUN] nothing unprocessed -- exiting")
+                return
+            time.sleep(poll_secs)
+            continue
+
+        # Found work -> reset idle counter
+        idle_cycles = 0
+
+        for game_id, model, prompt_path in unprocessed:
+            try:
+                process_one(
+                    game_id=game_id, model=model, prompt_path=prompt_path,
+                    games_by_id=games_by_id, daily_dir=daily_dir,
+                    picks_path=picks_path, processed_path=processed_path,
+                    processed_doc=processed_doc, dry_run=dry_run,
+                )
+            except Exception as e:
+                # A single bad file must never kill the runner
+                print(f"[API ERROR] {model} {game_id} -- unexpected: {e}")
+                if not dry_run:
+                    mark_failed(processed_path, processed_doc, game_id, model)
+
+        # In dry-run, one pass over the discovered files is enough
+        if dry_run:
+            print(f"\n[DRY-RUN] single pass complete -- exiting")
+            return
+
+        time.sleep(poll_secs)
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Parser/runner -- processes assembled prompts into logged picks"
+    )
+    parser.add_argument("--date", required=True,
+                        help="Slate date YYYY-MM-DD (US Eastern). Required.")
+    parser.add_argument("--sport", default="mlb", help="Sport (default: mlb)")
+    parser.add_argument("--model", default=None,
+                        help="Run one model only (omit = all models)")
+    parser.add_argument("--dry-run", dest="dry_run", action="store_true",
+                        help="Parse + math only; no API calls, no pick writes")
+    parser.add_argument("--poll-interval", dest="poll_interval", type=int, default=30,
+                        help="Seconds between scans (default: 30)")
+    args = parser.parse_args()
+
+    try:
+        run_picks(
+            sport      = args.sport,
+            date       = args.date,
+            only_model = args.model,
+            poll_secs  = args.poll_interval,
+            dry_run    = args.dry_run,
+        )
+    except KeyboardInterrupt:
+        print("\n[SHUTDOWN] runner stopped")
+        sys.exit(0)

@@ -387,3 +387,9 @@ Step Seven: apply dispersion interaction.
 Step Eight: output one of the four allowed strings: `3u`, `1u`, `LEAN`, or `PASS`.
 
 The totals philosophy is that mean difference alone is not enough. A strong totals bet requires directional support from the scenario structure, not just an average inflated by one or two extreme outcomes.
+## MACHINE-READABLE GATE (Layer B / run_picks.py)
+<!-- ML edge in percentage points; totals edge in raw runs (mean_total - line).
+     Base edge cutoffs only; secondary conditions (FLB, consensus/sweep, price
+     ceilings, weather/key-number rules) are not yet executed by run_picks.py. -->
+GATE_ML: 3u>=8.0 1u>=4.5 lean>=2.5
+GATE_TOTALS: 3u>=1.6 1u>=1.0 lean>=0.6

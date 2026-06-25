@@ -62,3 +62,9 @@ Stakes are assigned strictly according to the following thresholds:
 *   **PASS**: Total_Edge < 0.35 runs.
 
 *Direction:* Bet OVER if `mean_total` > `market_OU_line`. Bet UNDER if `mean_total` < `market_OU_line`. If `mean_total` == `market_OU_line`, emit PASS.
+## MACHINE-READABLE GATE (Layer B / run_picks.py)
+<!-- ML edge in percentage points; totals edge in raw runs (mean_total - line).
+     Base edge cutoffs only; secondary conditions (FLB, consensus/sweep, price
+     ceilings, weather/key-number rules) are not yet executed by run_picks.py. -->
+GATE_ML: 3u>=6.0 1u>=3.5 lean>=1.5
+GATE_TOTALS: 3u>=1.20 1u>=0.70 lean>=0.35

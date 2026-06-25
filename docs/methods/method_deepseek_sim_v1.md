@@ -76,3 +76,9 @@ Let market_total be the bookmaker’s offered Over/Under line. The difference de
 
 These thresholds reflect the typical overround and the difficulty of beating the market on totals. After the unadjusted totals stake is determined, the dispersion_verdict is applied in exactly the same way as for moneylines: "PASS" kills the bet entirely regardless of delta magnitude; "CAP" forces any 3u bet down to 1u. "OK" leaves the stake unchanged.  
 There is no favorite-longshot adjustment for totals, because the totals market does not exhibit the same systematic bias as the moneyline (the distance from 50% is not a meaningful concept for an Over/Under price). The totals logic operates purely on the computed mean_total, the market line, and the dispersion flag.
+## MACHINE-READABLE GATE (Layer B / run_picks.py)
+<!-- ML edge in percentage points; totals edge in raw runs (mean_total - line).
+     Base edge cutoffs only; secondary conditions (FLB, consensus/sweep, price
+     ceilings, weather/key-number rules) are not yet executed by run_picks.py. -->
+GATE_ML: 3u>=6.0 1u>=4.0 lean>=2.0
+GATE_TOTALS: 3u>=1.5 1u>=0.75 lean>=0.25
