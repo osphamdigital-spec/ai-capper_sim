@@ -1,610 +1,616 @@
 #!/usr/bin/env python
 """
-scripts/run_lineup_watcher.py
+scripts/run_lineup_watcher.py  --  JIT trigger (build step 4 of 7)
 
-Continuous loop — polls MLB lineups, fires AI confirm-checks when clusters
-of wagered games confirm, and writes auto-HOLDs for any that never do.
+Polls the MLB API for lineup confirmation. When both lineups for a game are
+confirmed, the game is grouped into a 40-minute cluster. At T-60 before the
+earliest first pitch in a cluster, this script calls build_prompt() for every
+confirmed game x every model in the roster, writing the assembled prompt files.
 
-Reads:
-  daily/{sport}/{date}/_watch.json        (built by watch_set.py)
-  daily/{sport}/{date}/_fired.json        (dedup ledger — created here)
-  data/{sport}/{date}/games.json          (updated here with confirmed lineups)
-
-Writes:
-  daily/{sport}/{date}/_fired.json        (crash-safe, append-on-fire)
-  daily/{sport}/{date}/_watch.json        (updated confirmed/confirmed_at fields)
-  data/{sport}/{date}/games.json          (context.lineups added on confirmation)
-  daily/{sport}/{date}/{model}_confirm.json  (via query_model.py or direct auto-HOLD)
+This script does NOT call any model API. That is step 5 (parser/runner).
 
 Usage:
-  python scripts/run_lineup_watcher.py
-  python scripts/run_lineup_watcher.py --date 2026-06-20
-  python scripts/run_lineup_watcher.py --sport mlb --date 2026-06-20 --poll 90
+    py -3.12 scripts/run_lineup_watcher.py --date 2026-06-25
+    py -3.12 scripts/run_lineup_watcher.py --date 2026-06-25 --dry-run
+    py -3.12 scripts/run_lineup_watcher.py --date 2026-06-25 --poll-interval 90
+
+Reads:
+    data/{sport}/{date}/games.json          -- built by fetch scripts
+    docs/model_roster.md                    -- active model list (read fresh each fire)
+    docs/methods/method_{model}_sim_v1.md   -- loaded inside build_prompt()
+
+Writes:
+    data/{sport}/{date}/games.json          -- updated with confirmed lineup data
+    daily/{sport}/{date}/_fired.json        -- cluster/game dedup ledger (crash-safe)
+    daily/{sport}/{date}/{game_id}/{model}_prompt.txt  -- via build_prompt()
 """
 
 import argparse
 import json
-import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+# ---------------------------------------------------------------------------
+# Project paths
+# ---------------------------------------------------------------------------
 PROJECT_ROOT = Path(__file__).parent.parent
 SCRIPTS_DIR  = Path(__file__).parent
+
+# Add scripts/ to path so we can import build_prompt and tz_util
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-from tz_util import ET
+from tz_util      import ET          # US Eastern timezone object (from v2 tz_util.py)
+from build_prompt import build_prompt, load_model_roster  # step-3 module
 
-# Same Windows Python path used by all other orchestrators in this project
+# ---------------------------------------------------------------------------
+# Constants (all overridable via command-line args)
+# ---------------------------------------------------------------------------
+MLB_API_BASE        = "https://statsapi.mlb.com/api/v1"
+CLUSTER_WINDOW_MINS = 40    # games within 40 min of each other -> same cluster
+FIRE_BEFORE_MINS    = 60    # fire cluster at T-60 before earliest first pitch
+
+# Machine-specific Python path -- used only if subprocess calls are ever needed.
+# All internal calls use direct imports, not subprocess.
 PYTHON = r"C:\Users\marko\AppData\Local\Programs\Python\Python312\python.exe"
 
-MLB_API_BASE        = "https://statsapi.mlb.com/api/v1"
-POLL_INTERVAL_SECS  = 120   # 2 min between MLB API polls (free; no throttle needed)
-CLUSTER_WINDOW_MINS = 40    # games whose first pitch is within 40 min -> same cluster
-FIRE_BEFORE_MINS    = 60    # fire each cluster at T-60 of its earliest game
 
+# ---------------------------------------------------------------------------
+# MLB API helpers
+# ---------------------------------------------------------------------------
 
-# ── MLB API ───────────────────────────────────────────────────────────────────
-
-def _api_get(url: str, params: dict = None) -> dict | None:
-    """HTTP GET via stdlib urllib. Returns parsed JSON or None on error."""
+def api_get(url: str, params: dict = None) -> dict | None:
+    """
+    HTTP GET via stdlib urllib (no third-party libs needed).
+    Returns parsed JSON dict or None on any error.
+    Always fails silently -- a bad poll should never crash the watcher.
+    """
     if params:
         url = url + "?" + urllib.parse.urlencode(params)
     try:
+        # Set a User-Agent header -- some MLB API endpoints reject default Python UA
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        print(f"  [API] HTTP {e.code}")
+        print(f"  [API] HTTP {e.code} -- {url}")
         return None
     except urllib.error.URLError as e:
-        print(f"  [API] connection error — {e.reason}")
+        print(f"  [API] connection error -- {e.reason}")
         return None
     except Exception as e:
-        print(f"  [API] error — {e}")
+        print(f"  [API] unexpected error -- {e}")
         return None
 
 
-def _fetch_lineups_for_date(date: str) -> dict:
+def fetch_confirmed_lineups(date: str) -> dict:
     """
-    Poll schedule?hydrate=lineups for the date.
-    Returns {gamePk (int): raw_lineups_dict} for every game MLB considers confirmed
-    (i.e. awayPlayers or homePlayers lists are non-empty in the response).
+    One MLB API call for the full slate -- returns all games that have both
+    home and away batting orders posted.
+
+    Returns: {gamePk (int): {"awayPlayers": [...], "homePlayers": [...]}}
+
+    Only includes games where BOTH sides have non-empty player lists.
+    A game with only one side posted is not yet fully confirmed.
     """
-    data = _api_get(f"{MLB_API_BASE}/schedule", {
+    data = api_get(f"{MLB_API_BASE}/schedule", {
         "sportId": 1,
         "date":    date,
-        "hydrate": "lineups",
+        "hydrate": "lineups,probablePitcher,weather,broadcasts",
     })
     if not data:
         return {}
-    result: dict = {}
+
+    confirmed = {}
     for date_block in data.get("dates", []):
         for game in date_block.get("games", []):
             pk      = game.get("gamePk")
             lineups = game.get("lineups") or {}
-            if pk and (lineups.get("awayPlayers") or lineups.get("homePlayers")):
-                result[pk] = lineups
-    return result
+            away_pl = lineups.get("awayPlayers") or []
+            home_pl = lineups.get("homePlayers") or []
+            # Both sides must have batting orders to count as confirmed
+            if pk and away_pl and home_pl:
+                confirmed[pk] = lineups
+
+    return confirmed
 
 
-def _fetch_il_players(team_id: int, season: str) -> list:
-    """Fetch IL roster for one team. Mirrors fetch_lineups.py."""
-    data = _api_get(f"{MLB_API_BASE}/teams/{team_id}/roster", {
-        "rosterType": "40Man",
-        "season":     season,
-    })
-    if not data:
-        return []
-    il_kw = ("IL", "Injured List")
-    out   = []
-    for player in data.get("roster", []):
-        desc = player.get("status", {}).get("description", "")
-        if any(k in desc for k in il_kw):
-            out.append({
-                "name": player.get("person", {}).get("fullName", "Unknown"),
-                "pos":  player.get("position", {}).get("abbreviation", ""),
-            })
-    return out
+def parse_batting_order(players: list) -> list:
+    """
+    Convert a raw awayPlayers/homePlayers list into batting-order dicts.
+    Includes bat_hand ("L"/"R"/"S") from batSide.code when available.
+    List is already in batting order as returned by the API.
+    """
+    order = []
+    for i, player in enumerate(players, start=1):
+        name     = player.get("fullName", "Unknown")
+        pos      = player.get("primaryPosition", {}).get("abbreviation", "")
+        bat_hand = player.get("batSide", {}).get("code")  # "L", "R", or "S"
+        entry    = {"name": name, "pos": pos, "bat_order": i}
+        if bat_hand:
+            entry["bat_hand"] = bat_hand
+        order.append(entry)
+    return order
 
 
-def _parse_batting_order(players: list) -> list:
-    """Convert awayPlayers/homePlayers list to batting-order dicts. Mirrors fetch_lineups.py."""
-    return [
-        {
-            "name":      p.get("fullName", "Unknown"),
-            "pos":       p.get("primaryPosition", {}).get("abbreviation", ""),
-            "bat_order": i,
-        }
-        for i, p in enumerate(players, start=1)
-    ]
+# ---------------------------------------------------------------------------
+# Atomic file I/O -- write to .tmp then rename, so a crash never corrupts
+# ---------------------------------------------------------------------------
 
-
-# ── File I/O (atomic: write to .tmp then rename) ─────────────────────────────
-
-def _save(path: Path, doc) -> None:
+def save_json(path: Path, doc) -> None:
+    """Write JSON atomically: temp file -> rename. Crash-safe."""
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
     tmp.replace(path)
+    print(f"  [SAVE] {path.name}")
 
 
-def _load_watch(path: Path) -> dict:
+# ---------------------------------------------------------------------------
+# _fired.json -- cluster/game dedup ledger
+# ---------------------------------------------------------------------------
+
+def load_fired(path: Path) -> dict:
+    """
+    Load _fired.json. Returns empty structure if file doesn't exist yet.
+    Schema:
+      {
+        "fired_clusters": ["HH:MM", ...],  -- ET time strings of already-fired clusters
+        "fired_games":    ["game_id", ...]  -- individual game_ids whose prompts were built
+      }
+    """
     if not path.exists():
-        print(f"ERROR: _watch.json not found at {path}")
-        print("  Run:  python scripts/watch_set.py --date <date>  first")
-        sys.exit(1)
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _load_fired(path: Path) -> dict:
-    if not path.exists():
-        return {"fired": {}}
+        return {"fired_clusters": [], "fired_games": []}
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
-        return {"fired": {}}
+        # Corrupted file -- start fresh (better than crashing)
+        return {"fired_clusters": [], "fired_games": []}
 
 
-def _load_games(path: Path) -> list:
-    return json.loads(path.read_text(encoding="utf-8"))
+def cluster_key(cluster: list) -> str:
+    """
+    Stable string key for a cluster: HH:MM (ET) of the earliest first pitch.
+    Used as the dedup key in _fired.json["fired_clusters"].
+    """
+    earliest = min(parse_game_dt(g) for g in cluster)
+    return earliest.astimezone(ET).strftime("%H:%M")
 
 
-# ── Fired-set helpers ─────────────────────────────────────────────────────────
-
-def _fkey(model: str, game_id: str) -> str:
-    return f"{model}_{game_id}"
-
-
-def _is_fired(fired_doc: dict, model: str, game_id: str) -> bool:
-    return _fkey(model, game_id) in fired_doc.get("fired", {})
-
-
-def _mark_fired(fired_path: Path, fired_doc: dict,
-                model: str, game_id: str, reason: str) -> None:
-    """Append to _fired.json and persist immediately — crash-safe dedup."""
-    fired_doc.setdefault("fired", {})[_fkey(model, game_id)] = {
-        "fired_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "reason":   reason,
-    }
-    _save(fired_path, fired_doc)
+def mark_cluster_fired(fired_path: Path, fired_doc: dict,
+                       key: str, game_ids: list) -> None:
+    """
+    Record a cluster as fired and save atomically.
+    Adds the cluster key and all game_ids to the ledger.
+    """
+    if key not in fired_doc["fired_clusters"]:
+        fired_doc["fired_clusters"].append(key)
+    for gid in game_ids:
+        if gid not in fired_doc["fired_games"]:
+            fired_doc["fired_games"].append(gid)
+    save_json(fired_path, fired_doc)
 
 
-# ── Cluster helpers ───────────────────────────────────────────────────────────
+# ---------------------------------------------------------------------------
+# Cluster logic (ported from v2, cluster_window and fire_before are constants)
+# ---------------------------------------------------------------------------
 
-def _parse_dt(entry: dict) -> datetime:
+def parse_game_dt(game: dict) -> datetime:
+    """
+    Parse commence_et from a games.json game object.
+    Falls back to a far-future sentinel if the field is missing or malformed,
+    so the game sorts last and is never accidentally fired early.
+    """
     try:
-        return datetime.fromisoformat(entry["commence_et"])
+        return datetime.fromisoformat(game["commence_et"])
     except Exception:
-        return datetime.max.replace(tzinfo=timezone.utc)
+        # Use a far-future datetime as a safe sentinel
+        return datetime(9999, 12, 31, tzinfo=timezone.utc)
 
 
-def _cluster_games(entries: list) -> list:
+def cluster_games(games: list) -> list:
     """
-    Group watch entries into time clusters using greedy left-anchored merge.
-    Two games land in the same cluster when the gap from the cluster's
-    EARLIEST game to any subsequent game is <= CLUSTER_WINDOW_MINS.
-    Returns list of clusters (each a list of game entry dicts).
+    Group a list of game dicts into time clusters.
+
+    Algorithm: greedy left-anchored merge.
+      - Sort games by first-pitch time.
+      - Walk left to right: add a game to the current cluster if it starts
+        within CLUSTER_WINDOW_MINS of the cluster's EARLIEST game.
+      - When the gap exceeds the window, start a new cluster.
+
+    Returns: list of clusters, each cluster is a list of game dicts.
     """
-    if not entries:
+    if not games:
         return []
-    sorted_entries = sorted(entries, key=_parse_dt)
-    clusters: list = []
-    cluster:  list = [sorted_entries[0]]
-    anchor_t: datetime = _parse_dt(sorted_entries[0])
 
-    for entry in sorted_entries[1:]:
-        t = _parse_dt(entry)
-        if (t - anchor_t).total_seconds() <= CLUSTER_WINDOW_MINS * 60:
-            cluster.append(entry)
+    sorted_games = sorted(games, key=parse_game_dt)
+    clusters     = []
+    current      = [sorted_games[0]]
+    anchor_dt    = parse_game_dt(sorted_games[0])
+
+    for game in sorted_games[1:]:
+        dt  = parse_game_dt(game)
+        gap = (dt - anchor_dt).total_seconds()
+        if gap <= CLUSTER_WINDOW_MINS * 60:
+            current.append(game)
         else:
-            clusters.append(cluster)
-            cluster  = [entry]
-            anchor_t = t
+            clusters.append(current)
+            current   = [game]
+            anchor_dt = dt
 
-    clusters.append(cluster)
+    clusters.append(current)
     return clusters
 
 
-def _fire_time(cluster: list) -> datetime:
-    """T-FIRE_BEFORE_MINS before the earliest first pitch in this cluster."""
-    return min(_parse_dt(e) for e in cluster) - timedelta(minutes=FIRE_BEFORE_MINS)
-
-
-# ── Auto-HOLD writer ──────────────────────────────────────────────────────────
-
-def _write_auto_hold(
-    model:       str,
-    sport:       str,
-    date:        str,
-    model_entry: dict,   # one dict from game_entry["models"] for this model+market
-    game_entry:  dict,
-) -> None:
+def fire_time(cluster: list) -> datetime:
     """
-    Write one HOLD entry for this model's pick directly to {model}_confirm.json.
-    No API call. Merges with any existing entries for other game_ids or markets.
+    The time this cluster should fire: T-FIRE_BEFORE_MINS before the earliest
+    first pitch in the cluster.
     """
-    gid       = game_entry["game_id"]
-    market    = model_entry.get("pick_market")
-    daily_dir = PROJECT_ROOT / "daily" / sport / date
-    out_path  = daily_dir / f"{model}_confirm.json"
+    earliest = min(parse_game_dt(g) for g in cluster)
+    return earliest - timedelta(minutes=FIRE_BEFORE_MINS)
 
-    new_entry = {
-        "game_id":          gid,
-        "matchup":          game_entry.get("matchup"),
-        "pick_raw":         model_entry.get("pick_raw"),
-        "pick_market":      market,
-        "pick_side":        model_entry.get("pick_side"),
-        "original_action":  model_entry.get("action"),
-        "original_units":   model_entry.get("units"),
-        "original_price":   model_entry.get("price"),
-        "original_edge":    None,
-        "original_reason":  model_entry.get("reason"),
-        "cc_outcome":        "HOLD",
-        "cc_driver":         "none",
-        "cc_cited_fact":     "lineup never confirmed pre-lock",
-        "cc_new_units":      model_entry.get("units"),
-        "cc_new_units_raw":  None,
-        "cc_guard_override": None,
-        "cc_parse_warning":  None,
-    }
 
-    # Keep existing entries for other game_ids or other markets on same game
-    existing:      list = []
-    existing_raws: list = []
-    if out_path.exists():
+# ---------------------------------------------------------------------------
+# Prompt fire -- calls build_prompt() for every game x model in a cluster
+# ---------------------------------------------------------------------------
+
+def fire_cluster(cluster: list, sport: str, date: str,
+                 fired_path: Path, fired_doc: dict,
+                 dry_run: bool, ckey: str, ft_et: str) -> None:
+    """
+    For every game in the (already game-level-deduped) cluster x every model:
+      1. Call build_prompt() -- assembles and writes the prompt file
+      2. Log the result
+      3. Mark each game as fired in _fired.json
+
+    ckey/ft_et are passed by the caller from the FULL cluster, so the dedup
+    key stays stable even when this is a filtered subset of late-confirming
+    games joining an already-fired cluster.
+
+    On error per game/model: log and continue -- never halt the cluster.
+    """
+    now_et     = datetime.now(ET).strftime("%Y-%m-%dT%H:%M:%S ET")
+    matchups   = ", ".join(
+        f"{g['away']['abbr']}@{g['home']['abbr']}" for g in cluster
+    )
+
+    print(f"\n[CLUSTER] {ckey} -- {len(cluster)} game(s): {matchups}")
+    print(f"  Fire time: {ft_et}  |  Triggered at: {now_et}")
+
+    # Read roster fresh from disk -- so a model added/removed takes effect immediately
+    try:
+        roster = sorted(load_model_roster())
+    except Exception as e:
+        print(f"  [ERROR] Could not load model roster: {e}")
+        return
+
+    print(f"  Models: {roster}\n")
+
+    game_ids_fired = []
+
+    for game in cluster:
+        gid     = game["game_id"]
+        away    = game["away"]["abbr"]
+        home    = game["home"]["abbr"]
+        matchup = f"{away}@{home}"
+
+        for model in roster:
+            tag = f"[FIRE] {date} cluster={ckey} game={gid} model={model}"
+
+            if dry_run:
+                # Dry-run: log what would fire without actually building prompts
+                print(f"  [DRY-RUN] {tag} -> would call build_prompt()")
+                continue
+
+            try:
+                result = build_prompt(
+                    game_id    = gid,
+                    model      = model,
+                    sport      = sport,
+                    slate_date = date,
+                )
+                audit = f"daily/{sport}/{date}/{gid}/{model}_prompt.txt"
+                print(f"  {tag} -> prompt ready ({audit})")
+
+            except Exception as e:
+                # Log full traceback so the error is diagnosable, then continue
+                print(f"  [ERROR] {tag}")
+                print(f"    {e}")
+                traceback.print_exc()
+
+        game_ids_fired.append(gid)
+
+    # Mark the whole cluster as fired (even in dry-run, so re-runs are idempotent)
+    if not dry_run:
+        mark_cluster_fired(fired_path, fired_doc, ckey, game_ids_fired)
+        print(f"  [FIRED] cluster={ckey} -- {len(game_ids_fired)} game(s) marked in _fired.json")
+    else:
+        print(f"  [DRY-RUN] cluster={ckey} -- would mark {len(game_ids_fired)} game(s) fired")
+
+
+# ---------------------------------------------------------------------------
+# games.json helpers
+# ---------------------------------------------------------------------------
+
+def load_games(games_path: Path) -> list:
+    """Load games.json. Returns empty list if file missing (watcher keeps polling)."""
+    if not games_path.exists():
+        return []
+    try:
+        return json.loads(games_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        print(f"  [WARN] Could not parse games.json: {e}")
+        return []
+
+
+def update_lineups_in_games(games: list, confirmed_by_pk: dict,
+                             now_utc: str, season: str) -> bool:
+    """
+    For each game in the list whose mlb_game_pk appears in confirmed_by_pk,
+    write the confirmed lineup data into context.lineups (same shape as
+    fetch_lineups.py writes, so build_prompt.py reads it correctly).
+
+    Returns True if any game was newly confirmed (so caller knows to save).
+    """
+    changed = False
+    for game in games:
+        pk  = game.get("mlb_game_pk")
+        raw = confirmed_by_pk.get(pk) if pk else None
+        if not raw:
+            continue
+
+        ctx = game.get("context") or {}
+        lu  = ctx.get("lineups") or {}
+
+        # Skip if both sides already marked confirmed (idempotent)
+        if (lu.get("away", {}).get("status") == "confirmed"
+                and lu.get("home", {}).get("status") == "confirmed"):
+            continue
+
+        away_order = parse_batting_order(raw.get("awayPlayers") or [])
+        home_order = parse_batting_order(raw.get("homePlayers") or [])
+
+        ctx["lineups"] = {
+            "away": {
+                "status":      "confirmed",
+                "order":       away_order,
+                "il_absences": lu.get("away", {}).get("il_absences", []),
+            },
+            "home": {
+                "status":      "confirmed",
+                "order":       home_order,
+                "il_absences": lu.get("home", {}).get("il_absences", []),
+            },
+            "fetched_at": now_utc,
+        }
+        game["context"] = ctx
+        changed = True
+
+    return changed
+
+
+def confirmed_games(games: list) -> list:
+    """
+    Return only games where both lineups are confirmed.
+    These are the candidates for cluster grouping.
+    """
+    out = []
+    for game in games:
+        lu = (game.get("context") or {}).get("lineups") or {}
+        if (lu.get("away", {}).get("status") == "confirmed"
+                and lu.get("home", {}).get("status") == "confirmed"):
+            out.append(game)
+    return out
+
+
+def all_first_pitches_passed(games: list) -> bool:
+    """
+    True if every game on the slate has a first-pitch time that is now in the past.
+    Used as an exit condition -- once all games have started, no new confirmations
+    can arrive that we would need to act on.
+    """
+    now = datetime.now(timezone.utc)
+    for game in games:
         try:
-            old      = json.loads(out_path.read_text(encoding="utf-8"))
-            existing = [
-                e for e in old.get("picks", [])
-                if not (e.get("game_id") == gid and e.get("pick_market") == market)
-            ]
-            # Preserve prior clusters' raw model output (audit trail)
-            existing_raws = old.get("raw_responses", [])
+            dt = datetime.fromisoformat(game["commence_et"])
+            if now < dt:
+                return False  # at least one game hasn't started yet
         except Exception:
-            existing      = []
-            existing_raws = []
-
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    daily_dir.mkdir(parents=True, exist_ok=True)
-    doc = {
-        "model":         model,
-        "date":          date,
-        "sport":         sport,
-        "checked_at":    now_iso,
-        "picks":         existing + [new_entry],
-        "raw_responses": existing_raws + [{
-            "checked_at": now_iso,
-            "game_ids":   [gid],
-            "source":     "auto_hold",
-            "text":       None,
-        }],
-        "raw_response":  None,   # latest writer was a no-API auto-HOLD
-    }
-    out_path.write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
-
-
-# ── Exit condition ────────────────────────────────────────────────────────────
-
-def _all_resolved(watch_doc: dict, fired_doc: dict) -> bool:
-    """True when every model+game_id pair in the watch set has an entry in _fired.json."""
-    for entry in watch_doc.get("games", {}).values():
-        gid = entry["game_id"]
-        for me in entry.get("models", []):
-            if not _is_fired(fired_doc, me["model"], gid):
-                return False
+            pass
     return True
 
 
-# ── Main loop ─────────────────────────────────────────────────────────────────
+# ---------------------------------------------------------------------------
+# Main watcher loop
+# ---------------------------------------------------------------------------
 
-def run_watcher(sport: str, date: str, poll_secs: int) -> None:
+def run_watcher(sport: str, date: str, poll_secs: int, dry_run: bool) -> None:
+    """
+    Main loop:
+      1. Load games.json (warn if missing; keep polling -- fetch scripts may be running)
+      2. Poll MLB API for newly confirmed lineups; update games.json
+      3. Group confirmed games into clusters
+      4. Fire any clusters whose T-60 has passed and haven't fired yet
+      5. Exit when all games on the slate have started (no further action possible)
+    """
+    # -- Path setup -----------------------------------------------------------
     daily_dir  = PROJECT_ROOT / "daily" / sport / date
     data_dir   = PROJECT_ROOT / "data"  / sport / date
-    watch_path = daily_dir / "_watch.json"
-    fired_path = daily_dir / "_fired.json"
     games_path = data_dir  / "games.json"
-    season     = date[:4]
+    fired_path = daily_dir / "_fired.json"
 
-    print(f"\n{'=' * 55}")
+    daily_dir.mkdir(parents=True, exist_ok=True)
+
+    # -- Banner ---------------------------------------------------------------
+    mode_tag = "  *** DRY-RUN MODE -- no prompts will be written ***" if dry_run else ""
+    print(f"\n{'='*60}")
     print(f"  LINEUP WATCHER  {sport.upper()}  {date}")
-    print(f"  Poll: {poll_secs}s  |  Cluster window: {CLUSTER_WINDOW_MINS}min  |  Fire: T-{FIRE_BEFORE_MINS}min")
-    print(f"{'=' * 55}\n")
+    print(f"  Poll: {poll_secs}s  |  Cluster: {CLUSTER_WINDOW_MINS}min  |  Fire: T-{FIRE_BEFORE_MINS}min")
+    if mode_tag:
+        print(mode_tag)
+    print(f"{'='*60}\n")
 
-    watch_doc = _load_watch(watch_path)
-    fired_doc = _load_fired(fired_path)
-    n_watch   = len(watch_doc.get("games", {}))
+    # -- Load prior fired state (survives crash/restart) ---------------------
+    fired_doc = load_fired(fired_path)
+    print(f"[STARTUP] Fired clusters already logged: {fired_doc['fired_clusters']}")
+    print(f"[STARTUP] Fired games already logged:    {len(fired_doc['fired_games'])}\n")
 
-    print(f"Watch set: {n_watch} game(s) with wagered/lean picks\n")
-    if n_watch == 0:
-        print("Watch set is empty — nothing to do.")
-        return
-
-    # ── Startup reconciliation ────────────────────────────────────────────────
-    # If games.json already has confirmed lineups for any watch-set game (e.g.
-    # from a prior fetch_lineups.py run, or a partial prior watcher run),
-    # mark them confirmed now so the first poll tick doesn't re-fetch needlessly.
-    if games_path.exists():
-        games     = _load_games(games_path)
-        ctx_by_pk = {
-            g.get("mlb_game_pk"): g.get("context") or {}
-            for g in games
-            if g.get("mlb_game_pk")
-        }
-        reconciled = 0
-        for entry in watch_doc["games"].values():
-            if entry.get("confirmed"):
-                continue
-            ctx = ctx_by_pk.get(entry.get("mlb_game_pk"), {})
-            lu  = ctx.get("lineups") or {}
-            if (lu.get("away", {}).get("status") == "confirmed"
-                    and lu.get("home", {}).get("status") == "confirmed"):
-                entry["confirmed"]    = True
-                entry["confirmed_at"] = (
-                    lu.get("fetched_at")
-                    or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                )
-                reconciled += 1
-                print(f"  Startup reconcile: already confirmed — {entry['matchup']}")
-        if reconciled:
-            _save(watch_path, watch_doc)
-
-    if _all_resolved(watch_doc, fired_doc):
-        print("\nAll picks already resolved (prior run). Exiting cleanly.")
-        return
-
-    calls_fired = 0
-    auto_holds  = 0
-    tick        = 0
+    tick = 0
 
     while True:
-        tick   += 1
-        now     = datetime.now(timezone.utc)
-        now_str = now.strftime("%H:%M:%S UTC")
+        tick  += 1
+        now_utc_dt = datetime.now(timezone.utc)
+        now_utc_s  = now_utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        now_et_s   = now_utc_dt.astimezone(ET).strftime("%H:%M ET")
 
-        # ── Auto-HOLD pass ────────────────────────────────────────────────────
-        # Any unconfirmed game whose first pitch has passed -> HOLD all wagering models.
-        for entry in watch_doc["games"].values():
-            if entry.get("confirmed"):
+        # ── Load current games.json ──────────────────────────────────────────
+        games = load_games(games_path)
+        if not games:
+            print(f"[POLL] {now_et_s} -- games.json missing or empty at {games_path}")
+            print(f"         Run fetch scripts first. Retrying in {poll_secs}s...")
+            time.sleep(poll_secs)
+            continue
+
+        # ── Poll MLB API for newly confirmed lineups ─────────────────────────
+        confirmed_by_pk = fetch_confirmed_lineups(date)
+        n_api_confirmed = len(confirmed_by_pk)
+
+        # Update games.json with any newly confirmed lineups
+        changed = update_lineups_in_games(games, confirmed_by_pk, now_utc_s, date[:4])
+        if changed:
+            save_json(games_path, games)
+
+        # Count confirmed vs pending for poll log
+        conf_games    = confirmed_games(games)
+        n_confirmed   = len(conf_games)
+        n_pending     = len(games) - n_confirmed
+        print(f"[POLL] {now_et_s} -- {n_confirmed} confirmed, {n_pending} pending "
+              f"(MLB API: {n_api_confirmed} with lineups posted)")
+
+        # ── Cluster fire pass ────────────────────────────────────────────────
+        clusters = cluster_games(conf_games)
+
+        for cluster in clusters:
+            # Stable key + fire time computed from the FULL cluster, so a late
+            # game joining an already-fired cluster keeps the original key.
+            ckey  = cluster_key(cluster)
+            ft    = fire_time(cluster)
+            ft_et = ft.astimezone(ET).strftime("%H:%M ET")
+
+            # Game-level dedup: only act on games whose prompts have not been
+            # built yet. This is what makes the late-fire path correct -- we
+            # filter by game_id, never skip the whole cluster by its key.
+            unfired = [
+                g for g in cluster
+                if g["game_id"] not in fired_doc["fired_games"]
+            ]
+            if not unfired:
+                continue   # every game in this cluster already fired
+
+            if now_utc_dt < ft:
+                # Not yet time to fire -- log how long until fire
+                wait_secs = int((ft - now_utc_dt).total_seconds())
+                matchups  = ", ".join(
+                    f"{g['away']['abbr']}@{g['home']['abbr']}" for g in unfired
+                )
+                print(f"  [CLUSTER] {ckey} ({matchups}) -- fires at {ft_et} "
+                      f"(in {wait_secs}s)")
                 continue
-            try:
-                commence = datetime.fromisoformat(entry["commence_et"])
-            except Exception:
-                continue
-            if now < commence:
-                continue
 
-            print(f"[{now_str}] AUTO-HOLD  {entry['matchup']}  (lineup never confirmed pre-lock)")
+            # T-60 has passed. Two distinct late-fire conditions, both logged:
+            # (a) this cluster key already fired -> these are late-confirming
+            #     games joining it; fire them now rather than dropping silently.
+            if ckey in fired_doc["fired_clusters"]:
+                late_matchups = ", ".join(
+                    f"{g['away']['abbr']}@{g['home']['abbr']}" for g in unfired
+                )
+                print(f"  [LATE-FIRE] cluster={ckey} -- {len(unfired)} game(s) "
+                      f"confirmed after cluster fired ({late_matchups}). Firing now.")
 
-            # Group by model before marking fired: a model with ML + Total on the
-            # same game needs both HOLDs written before the game_id is marked fired.
-            models_for_hold: dict = {}   # model -> [model_entry, ...]
-            for me in entry.get("models", []):
-                model = me["model"]
-                if _is_fired(fired_doc, model, entry["game_id"]):
-                    continue
-                models_for_hold.setdefault(model, []).append(me)
+            # (b) first pitch already passed for the earliest unfired game.
+            earliest_fp = min(parse_game_dt(g) for g in unfired)
+            if now_utc_dt > earliest_fp:
+                late_secs = int((now_utc_dt - earliest_fp).total_seconds())
+                print(f"  [LATE-FIRE] cluster={ckey} -- earliest first pitch "
+                      f"was {late_secs}s ago. Firing now with available data.")
 
-            for model, model_entries in models_for_hold.items():
-                for me in model_entries:
-                    _write_auto_hold(model, sport, date, me, entry)
-                _mark_fired(fired_path, fired_doc, model, entry["game_id"],
-                            "auto-hold:never-confirmed")
-                auto_holds += len(model_entries)
-                picks_str = ", ".join(me.get("pick_raw", "?") for me in model_entries)
-                print(f"  -> {model}: HOLD written ({picks_str})")
-
-            # Sentinel so this branch doesn't repeat on the next tick
-            entry["confirmed"]    = True
-            entry["confirmed_at"] = f"AUTO-HOLD:{now.strftime('%Y-%m-%dT%H:%M:%SZ')}"
-            _save(watch_path, watch_doc)
-
-        # ── Poll MLB API for unconfirmed games ────────────────────────────────
-        unconfirmed = [e for e in watch_doc["games"].values() if not e.get("confirmed")]
-
-        if unconfirmed:
-            lineup_by_pk    = _fetch_lineups_for_date(date)
-            newly_confirmed = []
-
-            games     = _load_games(games_path) if games_path.exists() else []
-            games_map = {g["game_id"]: g for g in games}
-
-            for entry in unconfirmed:
-                pk  = entry.get("mlb_game_pk")
-                raw = lineup_by_pk.get(pk) if pk else None
-                if not raw:
-                    continue
-
-                away_players = raw.get("awayPlayers") or []
-                home_players = raw.get("homePlayers") or []
-                # Require both sides to have batting orders before treating as confirmed
-                if not away_players or not home_players:
-                    continue
-
-                away_order = _parse_batting_order(away_players)
-                home_order = _parse_batting_order(home_players)
-
-                # Fetch IL rosters using team_ids already stored in games.json
-                away_il  = []
-                home_il  = []
-                game_obj = games_map.get(entry["game_id"])
-                if game_obj:
-                    ctx          = game_obj.get("context") or {}
-                    away_team_id = (ctx.get("team_away") or {}).get("team_id")
-                    home_team_id = (ctx.get("team_home") or {}).get("team_id")
-                    if away_team_id:
-                        away_il = _fetch_il_players(int(away_team_id), season)
-                    if home_team_id:
-                        home_il = _fetch_il_players(int(home_team_id), season)
-
-                    # Write confirmed lineups into games.json context — same shape
-                    # that build_confirm_check_prompt reads (away/home -> status/order/il_absences)
-                    ctx["lineups"] = {
-                        "away":       {"status": "confirmed", "order": away_order,
-                                       "il_absences": away_il},
-                        "home":       {"status": "confirmed", "order": home_order,
-                                       "il_absences": home_il},
-                        "fetched_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    }
-                    game_obj["context"] = ctx
-
-                entry["confirmed"]    = True
-                entry["confirmed_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-                newly_confirmed.append(entry)
-
-                il_note = f"  {len(away_il)+len(home_il)} IL" if (away_il or home_il) else ""
-                print(f"[{now_str}] CONFIRMED  {entry['matchup']}  "
-                      f"({len(away_order)} away / {len(home_order)} home batters{il_note})")
-
-            if newly_confirmed:
-                if games_map:
-                    _save(games_path, list(games_map.values()))
-                _save(watch_path, watch_doc)
-
-        # ── Cluster fire pass ─────────────────────────────────────────────────
-        # Only games that are genuinely confirmed (not the AUTO-HOLD sentinel)
-        # and still have at least one unfired model pick.
-        ready = [
-            entry for entry in watch_doc["games"].values()
-            if entry.get("confirmed")
-            and not (entry.get("confirmed_at") or "").startswith("AUTO-HOLD")
-            and any(
-                not _is_fired(fired_doc, me["model"], entry["game_id"])
-                for me in entry.get("models", [])
+            fire_cluster(
+                cluster    = unfired,
+                sport      = sport,
+                date       = date,
+                fired_path = fired_path,
+                fired_doc  = fired_doc,
+                dry_run    = dry_run,
+                ckey       = ckey,
+                ft_et      = ft_et,
             )
-        ]
 
-        for cluster in _cluster_games(ready):
-            ft = _fire_time(cluster)
-            if now < ft:
-                continue   # not time yet
+        # ── Exit condition ───────────────────────────────────────────────────
+        # Exit when all games have started -- no further lineup confirmations
+        # can change anything we need to act on.
+        if all_first_pitches_passed(games):
+            # Game-level completion check: every confirmed game has fired.
+            all_games_done = all(
+                g["game_id"] in fired_doc["fired_games"]
+                for g in confirmed_games(games)
+            )
+            if all_games_done:
+                print(f"\n{'='*60}")
+                print(f"  WATCHER COMPLETE  {sport.upper()}  {date}")
+                print(f"  All first pitches passed. All confirmed clusters fired.")
+                print(f"  Fired clusters : {fired_doc['fired_clusters']}")
+                print(f"  Fired games    : {len(fired_doc['fired_games'])}")
+                print(f"{'='*60}\n")
+                return
+            else:
+                # Some games confirmed but cluster didn't fire -- shouldn't happen
+                # but keep polling briefly rather than exit with unfired games
+                print(f"  [WARN] All pitches passed but some clusters unfired. "
+                      f"One more tick...")
 
-            cluster_gids = [e["game_id"] for e in cluster]
-            matchup_str  = ", ".join(e["matchup"] for e in cluster)
-
-            # Build per-model list of unfired game_ids in this cluster
-            models_in_cluster: dict = {}   # model -> [game_id, ...]
-            for entry in cluster:
-                gid = entry["game_id"]
-                for me in entry.get("models", []):
-                    model = me["model"]
-                    if _is_fired(fired_doc, model, gid):
-                        continue
-                    models_in_cluster.setdefault(model, []).append(gid)
-
-            # Dedup: model with ML+total on same game produces gid twice (one entry per pick)
-            models_in_cluster = {m: list(dict.fromkeys(gids)) for m, gids in models_in_cluster.items()}
-
-            if not models_in_cluster:
-                continue
-
-            ft_str = ft.strftime("%H:%M UTC")
-            print(f"\n[{now_str}] CLUSTER FIRE")
-            print(f"  Games   : {matchup_str}")
-            print(f"  Sched   : {ft_str}  |  Models: {list(models_in_cluster.keys())}")
-
-            for model, model_gids in models_in_cluster.items():
-
-                # Rebuild confirm-check prompt immediately before every cluster fire.
-                # build_confirm_check_prompt only includes games confirmed at call time,
-                # so an earlier-built prompt would be missing later-cluster games.
-                print(f"  [{model}] Building confirm-check prompt...")
-                bp = subprocess.run(
-                    [PYTHON, str(SCRIPTS_DIR / "build_prompt.py"),
-                     "--confirm-check", "--model", model,
-                     "--sport", sport, "--date", date],
-                    cwd=str(PROJECT_ROOT),
-                    capture_output=True, text=True,
-                )
-                if bp.returncode != 0:
-                    print(f"  [{model}] WARNING: build_prompt.py failed "
-                          f"(will attempt query with any existing prompt file):")
-                    print(f"    {(bp.stderr or '')[-300:]}")
-                else:
-                    print(f"  [{model}] Prompt built OK")
-
-                # Fire confirm-check API call for this model's cluster games
-                gids_str = ",".join(model_gids)
-                print(f"  [{model}] Calling --confirm-check  game_ids={model_gids}...")
-                qm = subprocess.run(
-                    [PYTHON, str(SCRIPTS_DIR / "query_model.py"),
-                     "--model", model, "--sport", sport, "--date", date,
-                     "--confirm-check", "--game-ids", gids_str],
-                    cwd=str(PROJECT_ROOT),
-                    capture_output=True, text=True,
-                )
-
-                if qm.returncode != 0:
-                    print(f"  [{model}] ERROR from query_model.py:")
-                    print(f"    {(qm.stderr or '')[-400:]}")
-                    # If every game in model_gids is past first pitch, write auto-HOLDs
-                    # rather than leaving picks unresolved indefinitely.
-                    all_past = all(
-                        now >= _parse_dt(next(e for e in cluster if e["game_id"] == gid))
-                        for gid in model_gids
-                    )
-                    if all_past:
-                        print(f"  [{model}] All games past first pitch — writing auto-HOLDs")
-                        for gid in model_gids:
-                            game_entry = watch_doc["games"][gid]
-                            for me in game_entry.get("models", []):
-                                if me["model"] == model:
-                                    _write_auto_hold(model, sport, date, me, game_entry)
-                            _mark_fired(fired_path, fired_doc, model, gid, "api-error:auto-hold")
-                            auto_holds += 1
-                    else:
-                        print(f"  [{model}] Will retry on next tick")
-                else:
-                    for gid in model_gids:
-                        _mark_fired(fired_path, fired_doc, model, gid, "confirm-check")
-                    calls_fired += 1
-                    print(f"  [{model}] Done -> {model}_confirm.json")
-                    # Echo decision-table lines from the subprocess stdout
-                    for line in (qm.stdout or "").splitlines():
-                        if any(tok in line for tok in
-                               ("→", "HOLD", "CANCEL", "UPGRADE", "DOWNGRADE", "GUARD")):
-                            print(f"    {line.strip()}")
-
-        # ── Exit check ────────────────────────────────────────────────────────
-        if _all_resolved(watch_doc, fired_doc):
-            print(f"\n{'=' * 55}")
-            print(f"  SLATE WATCHER COMPLETE  {sport.upper()}  {date}")
-            print(f"  Games watched   : {n_watch}")
-            print(f"  API calls fired : {calls_fired}")
-            print(f"  Auto-HOLDs      : {auto_holds}")
-            print(f"{'=' * 55}\n")
-            return
-
-        n_pending = sum(
-            1
-            for e in watch_doc["games"].values()
-            for me in e.get("models", [])
-            if not _is_fired(fired_doc, me["model"], e["game_id"])
-        )
-        print(f"[{now_str}] tick={tick}  pending={n_pending} pair(s)  "
-              f"sleeping {poll_secs}s...", end="\r", flush=True)
+        # ── Sleep until next poll ────────────────────────────────────────────
+        print(f"  Sleeping {poll_secs}s...", end="\r", flush=True)
         time.sleep(poll_secs)
 
 
-# ── Entry point ───────────────────────────────────────────────────────────────
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Watch for confirmed MLB lineups and fire confirm-check calls"
+        description="JIT lineup watcher -- polls MLB API, fires build_prompt at T-60"
     )
-    parser.add_argument("--sport", default="mlb")
-    parser.add_argument("--date",  default=None,
-                        help="Date YYYY-MM-DD (default: today in US Eastern Time)")
-    parser.add_argument("--poll",  default=POLL_INTERVAL_SECS, type=int,
-                        help=f"Poll interval seconds (default: {POLL_INTERVAL_SECS})")
+    parser.add_argument(
+        "--date", required=True,
+        help="Slate date YYYY-MM-DD (US Eastern). Required.",
+    )
+    parser.add_argument(
+        "--sport", default="mlb",
+        help="Sport code (default: mlb)",
+    )
+    parser.add_argument(
+        "--poll-interval", dest="poll_interval", type=int, default=60,
+        help="Seconds between MLB API polls (default: 60)",
+    )
+    parser.add_argument(
+        "--dry-run", dest="dry_run", action="store_true",
+        help="Assemble prompts but do not call any model API. Logs what would fire.",
+    )
     args = parser.parse_args()
-    date = args.date or datetime.now(ET).strftime("%Y-%m-%d")
 
     try:
-        run_watcher(sport=args.sport, date=date, poll_secs=args.poll)
+        run_watcher(
+            sport      = args.sport,
+            date       = args.date,
+            poll_secs  = args.poll_interval,
+            dry_run    = args.dry_run,
+        )
     except KeyboardInterrupt:
-        print("\n\nInterrupted. _fired.json is up to date — safe to restart.")
+        print("\n[SHUTDOWN] Watcher stopped by user. _fired.json is up to date.")
         sys.exit(0)
