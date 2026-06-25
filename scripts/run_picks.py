@@ -522,10 +522,19 @@ def read_best_odds(game: dict) -> dict:
                if (snap.get("total") or {}).get("line") is not None
                else (open_snap.get("total") or {}).get("line"))
 
+    # Best-available totals over/under PRICES at fire (best_available.total holds
+    # prices but not the line). Captured so grade_picks can grade totals payout at
+    # the price we actually had, not a grade-time proxy.
+    ba_total = ba.get("total") or {}
+    over_price  = (ba_total.get("over")  or {}).get("price")
+    under_price = (ba_total.get("under") or {}).get("price")
+
     return {
         "ml_away": ml_away,
         "ml_home": ml_home,
         "ou_line": ou_line,
+        "totals_over_price":  over_price,
+        "totals_under_price": under_price,
     }
 
 
@@ -681,6 +690,8 @@ def build_pick(game: dict, model: str, scenarios: list, verdict: str,
         "winshare":           math_out["winshare"],
         "totals_side":        totals_side,
         "totals_line":        float(ou_line) if ou_line is not None else None,
+        "totals_over_price":  odds.get("totals_over_price"),
+        "totals_under_price": odds.get("totals_under_price"),
         "totals_units":       totals_units,
         "totals_edge":        round(totals_edge, 3),
         "mean_total":         round(mean_total, 3),

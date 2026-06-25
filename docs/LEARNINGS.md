@@ -51,6 +51,15 @@ the American price (e.g. 102) for the best Over, not the line (e.g. 7.5). best_a
 has prices only, no line. Any code needing the totals line must read it from the snapshot.
 run_picks.py and build_prompt.py both do this.
 
+**2026-06-25** | build step 6 (grade_picks.py) — RESOLVED
+The v3 pick schema originally captured the totals O/U line but not the over/under PRICE
+at fire, so totals payout had to be graded with a proxy (games.json best_available at grade
+time, fallback -110). Fixed: run_picks.py build_pick now captures totals_over_price and
+totals_under_price from odds.best_available.total.{over,under}.price at fire. grade_picks.py
+totals_price() prefers the fire-captured price, then games.json best_available, then -110.
+ML payout was never affected (ml_price was always captured). CLV remains ML-leg only
+(closing totals price is captured by fetch_closing_odds but fire totals CLV is not computed).
+
 **2026-06-25** | build step 5 (run_picks.py) — gate convention
 run_picks.py executes each model's gate via a machine-readable line appended to its method doc:
   GATE_ML: 3u>=X 1u>=Y lean>=Z        (edge in PERCENTAGE POINTS)
