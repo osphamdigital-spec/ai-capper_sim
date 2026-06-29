@@ -20,25 +20,25 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).parent.parent
 METHODS_DIR = ROOT / "docs" / "methods"
 ENV_FILE = ROOT / ".env"
+PROMPT_FILE = ROOT / "docs" / "REAUTHORING PROMPT.md"
 
 load_dotenv(ENV_FILE)
 
-PROMPT = """The method document is your persistent external memory between stateless calls. Write it so a future instance of you can execute your method identically. Do not truncate, summarise, or abbreviate any section. Write every rule, threshold, and number out completely.
 
-Include all 7 sections in full:
+def load_prompt() -> str:
+    """Load the authoring prompt from disk and validate required sections are present.
 
-1. PHILOSOPHY — what you believe drives betting edge in MLB.
-2. SCENARIO ENGINE — how many scenarios you generate and why; how you decide their narratives from matchup variables (pitching, bullpen, platoon, weather, park, umpire, travel).
-3. WEIGHTING LOGIC — how you assign each scenario a probability weight grounded in real event likelihood, not symmetric defaults. Weights must sum to ~1.0.
-4. EDGE GATE — your own threshold(s) for turning computed edge into 1u / 3u / lean / pass. You may scale by price, sweep dominance, or anything you justify. State exact numbers. (Note: Layer B infrastructure only accepts: 3u, 1u, LEAN, or PASS).
-5. FAVORITE-LONGSHOT HANDLING — your stance on whether/how to adjust for market FLB.
-6. DISPERSION RULES — the exact standard-deviation or win-probability-variance thresholds at which you emit a dispersion_verdict. Your rules must map directly to the only three strings the code contract accepts: "OK", "CAP" (code caps stake at 1u), or "PASS" (kills bet entirely).
-7. TOTALS — how you turn mean_total vs market O/U into a totals stake. Include all thresholds, direction logic, and any dispersion interactions.
-
-TECHNICAL CONSTRAINT: The backend computes model_p, mean_total, and dispersion from your scenario data deterministically. Do not specify math you expect to do in prose. Your future simulation engine instance will output scenarios as a JSON array with these exact keys per scenario: `scenario_id`, `title`, `weight`, `team_a_runs`, `team_b_runs`, `total_runs`, `winner_flag_team_a` (1 if Team A wins, 0 if Team B wins), plus one global `dispersion_verdict` string. Design all thresholds and gates to execute against this exact structure.
-
-Output the method document only. No introductory or concluding prose. Start directly with:
-# Method Document - [Model Name] Simulation v1.0"""
+    If REAUTHOR_PAYLOAD_FILE is set, that file is used instead — it carries the full
+    reauthoring prompt plus the current method doc and a fix block for a targeted
+    re-author. It still must contain the required phrases (it embeds the prompt)."""
+    override = os.getenv("REAUTHOR_PAYLOAD_FILE")
+    src = Path(override) if override else PROMPT_FILE
+    text = src.read_text(encoding="utf-8")
+    required = ["COMMON FAILURE MODES — DO NOT REPEAT", "EXECUTION DECLARATION"]
+    for phrase in required:
+        if phrase not in text:
+            raise ValueError(f"Prompt file missing required phrase: {phrase!r}")
+    return text
 
 # ---------------------------------------------------------------------------
 # API callers — each returns (text: str) or raises
@@ -48,6 +48,7 @@ def call_openai_compat(base_url, api_key_env, model_id, label,
                        use_completion_tokens=False, extra_body=None, max_tokens=4096):
     """Generic OpenAI-compatible caller (OpenAI, DeepSeek, Qwen, Grok, Gemini, GLM)."""
     from openai import OpenAI
+    prompt = load_prompt()
     key = os.getenv(api_key_env)
     if not key:
         raise ValueError(f"Missing env var {api_key_env}")
@@ -55,7 +56,7 @@ def call_openai_compat(base_url, api_key_env, model_id, label,
     if base_url:
         client_kwargs["base_url"] = base_url
     client = OpenAI(**client_kwargs)
-    kwargs = dict(model=model_id, messages=[{"role": "user", "content": PROMPT}])
+    kwargs = dict(model=model_id, messages=[{"role": "user", "content": prompt}])
     if use_completion_tokens:
         kwargs["max_completion_tokens"] = max_tokens
     else:
@@ -67,11 +68,26 @@ def call_openai_compat(base_url, api_key_env, model_id, label,
     if not text or not text.strip():
         finish = resp.choices[0].finish_reason
         raise ValueError(f"Empty response (finish_reason={finish})")
+    usage = resp.usage
+    if usage:
+        details = []
+        if hasattr(usage, "prompt_tokens"):
+            details.append(f"prompt={usage.prompt_tokens}")
+        if hasattr(usage, "completion_tokens"):
+            details.append(f"completion={usage.completion_tokens}")
+        if hasattr(usage, "completion_tokens_details") and usage.completion_tokens_details:
+            d = usage.completion_tokens_details
+            if hasattr(d, "reasoning_tokens") and d.reasoning_tokens:
+                details.append(f"reasoning={d.reasoning_tokens}")
+        if hasattr(usage, "total_tokens"):
+            details.append(f"total={usage.total_tokens}")
+        print(f"  [{label}] tokens: {', '.join(details)}")
     return text
 
 
 def call_anthropic(model_id, max_tokens=8192):
     import anthropic
+    prompt = load_prompt()
     key = os.getenv("CLAUDE_API_KEY") or os.getenv("ANTHROPIC_API_KEY")
     if not key:
         raise ValueError("Missing env var CLAUDE_API_KEY or ANTHROPIC_API_KEY")
@@ -79,7 +95,7 @@ def call_anthropic(model_id, max_tokens=8192):
     msg = client.messages.create(
         model=model_id,
         max_tokens=max_tokens,
-        messages=[{"role": "user", "content": PROMPT}],
+        messages=[{"role": "user", "content": prompt}],
     )
     return msg.content[0].text
 
@@ -89,12 +105,13 @@ def call_gemini(model_id):
         import google.generativeai as genai
     except ImportError:
         raise ImportError("google-generativeai not installed: pip install google-generativeai")
+    prompt = load_prompt()
     key = os.getenv("GEMINI_API_KEY")
     if not key:
         raise ValueError("Missing env var GEMINI_API_KEY")
     genai.configure(api_key=key)
     model = genai.GenerativeModel(model_id)
-    resp = model.generate_content(PROMPT)
+    resp = model.generate_content(prompt)
     return resp.text
 
 
@@ -110,6 +127,7 @@ def _env(key, fallback=None):
 def call_kimi():
     """Kimi uses streaming with thinking enabled; must accumulate content chunks."""
     from openai import OpenAI
+    prompt = load_prompt()
     key = os.getenv("MOONSHOT_API_KEY")
     if not key:
         raise ValueError("Missing env var MOONSHOT_API_KEY")
@@ -120,7 +138,7 @@ def call_kimi():
     # on long-form writes, leaving the content field empty.
     stream = client.chat.completions.create(
         model=model_id,
-        messages=[{"role": "user", "content": PROMPT}],
+        messages=[{"role": "user", "content": prompt}],
         max_tokens=64000,
         stream=True,
         stream_options={"include_usage": True},
@@ -141,10 +159,11 @@ MODELS = {
     "chatgpt": lambda: call_openai_compat(
         base_url=None,
         api_key_env="OPENAI_API_KEY",
-        model_id=_env("CHATGPT_MODEL", "gpt-4o"),
+        model_id=_env("CHATGPT_MODEL", "gpt-5.4"),
         label="chatgpt",
         use_completion_tokens=True,
-        max_tokens=16000,
+        extra_body={"reasoning_effort": "medium"},
+        max_tokens=64000,
     ),
     "opus": lambda: call_anthropic("claude-opus-4-8", max_tokens=16000),
     "gemini": lambda: call_openai_compat(
@@ -174,7 +193,8 @@ MODELS = {
         api_key_env="XAI_API_KEY",
         model_id=_env("GROK_MODEL", "grok-4.3"),
         label="grok",
-        max_tokens=16000,
+        extra_body={"reasoning_effort": "medium"},
+        max_tokens=32000,
     ),
     # glm: not yet configured — skipped
     # "glm": lambda: call_openai_compat(...),
