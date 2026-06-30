@@ -1,0 +1,54 @@
+{
+  "sources": [
+    {
+      "name": "team_splits",
+      "origin": "mlb_api",
+      "fields": [
+        "wOBA_vs_LHP",
+        "wOBA_vs_RHP"
+      ],
+      "grain": "team"
+    },
+    {
+      "name": "splits_vs_LHP",
+      "origin": "static",
+      "fields": [
+        "Player",
+        "wOBA"
+      ],
+      "grain": "player",
+      "static_file": "splits_vs_LHP.txt"
+    },
+    {
+      "name": "splits_vs_RHP",
+      "origin": "static",
+      "fields": [
+        "Player",
+        "wOBA"
+      ],
+      "grain": "player",
+      "static_file": "splits_vs_RHP.txt"
+    },
+    {
+      "name": "player_season_woba",
+      "origin": "savant",
+      "fields": [
+        "wOBA"
+      ],
+      "grain": "player"
+    },
+    {
+      "name": "lineup_tracker",
+      "origin": "static",
+      "fields": [
+        "date",
+        "player",
+        "team",
+        "slot",
+        "flag"
+      ],
+      "grain": "team",
+      "static_file": "lineup_tracker.txt"
+    }
+  ]
+}

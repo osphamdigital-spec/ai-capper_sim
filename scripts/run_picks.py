@@ -34,6 +34,7 @@ Writes:
 """
 
 import argparse
+import importlib.util
 import json
 import math
 import re
@@ -101,6 +102,15 @@ FALLBACK_GATE_TOTALS = {
 # Exit after this many consecutive poll cycles with no unprocessed prompt files.
 IDLE_CYCLES_BEFORE_EXIT = 5
 
+# ---------------------------------------------------------------------------
+# Method 2 constants
+# ---------------------------------------------------------------------------
+
+# Shadow mode: when True, M2 lineup demotion is COMPUTED but NOT applied to the
+# live logged tier.  pre_m2_*_units == the actual live tier; post_m2_*_units is the
+# hypothetical.  Flip to False ONLY after post-mortem shows CAP/PASS games actually
+# lose at a rate that justifies live demotion.
+SHADOW_MODE = True
 
 def _env(key, fallback=None):
     """Read an env var (loaded from .env) with an optional fallback default."""
@@ -729,6 +739,149 @@ def load_method_doc_text(model: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Method 2 — lineup gate wiring
+# ---------------------------------------------------------------------------
+
+def _load_method2_gate(model: str):
+    """
+    Dynamically load docs/methods/method2/lineup_gate_{model}_v2.py and return
+    its lineup_gate() function, or None if the file is absent (e.g. glm HELD,
+    gate not yet authored).  Never raises — caller logs the skip.
+    """
+    gate_path = (PROJECT_ROOT / "docs" / "methods" / "method2"
+                 / f"lineup_gate_{model}_v2.py")
+    if not gate_path.exists():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location(f"_gate_m2_{model}", str(gate_path))
+        mod  = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return getattr(mod, "lineup_gate", None)
+    except Exception as exc:
+        print(f"[M2 WARN]  {model} -- gate import failed: {exc}")
+        return None
+
+
+def _load_method2_bundle(sport: str, date: str):
+    """
+    Load results/{sport}/{date}/method2_bundle.json and return its 'stats' dict,
+    or None if the file is absent.  Never raises.
+    """
+    bundle_path = PROJECT_ROOT / "results" / sport / date / "method2_bundle.json"
+    if not bundle_path.exists():
+        return None
+    try:
+        doc = json.loads(bundle_path.read_text(encoding="utf-8"))
+        return doc.get("stats")
+    except Exception as exc:
+        print(f"[M2 WARN]  bundle load failed ({bundle_path.name}): {exc}")
+        return None
+
+
+def apply_method2(pick: dict, game: dict, model: str, sport: str, date: str) -> None:
+    """
+    Run the Method 2 lineup gate for one pick and append M2 fields to the pick dict
+    in place.  Never raises — every failure path adds a no-demote fallback.
+
+    Demote-only contract:
+      M2 can only worsen (CAP/PASS) the tier dispersion already produced.
+      lineup_verdict is the ONLY field from the gate that is uniform across all six
+      active models (exactly OK/CAP/PASS).
+
+    lineup_lean is opaque colour — never parsed, never branched on.  The audit
+    (2026-06-30) found six completely different lean vocabularies:
+      kimi keep/trim/abandon | chatgpt none/<side> | opus prose phrases |
+      gemini stay/reduce_risk/abort | deepseek support/mild_concern/contradiction |
+      qwen <raw method1_pick side>
+    Log lineup_lean verbatim; do not key on it downstream.
+
+    SHADOW_MODE (module constant, default True):
+      True  -> post_m2 tier is computed but NOT applied; live tier is unchanged.
+               post-mortem measures the would-be impact without betting on it.
+      False -> demote is applied for real (flip only after post-mortem justifies it).
+    """
+    game_id = pick.get("game_id", "?")
+
+    # 1. Locate gate (absent = glm HELD or gate not yet authored)
+    lineup_gate_fn = _load_method2_gate(model)
+    if lineup_gate_fn is None:
+        print(f"[M2 SKIP]  {model} -- no v2 gate")
+        return
+
+    # 2. Locate bundle (gate must never fetch anything itself)
+    stats = _load_method2_bundle(sport, date)
+    if stats is None:
+        print(f"[M2 SKIP]  {model} {game_id} -- no bundle for slate")
+        return
+
+    # 3. Assemble gate inputs
+    lineups = game.get("lineups", {})        # confirmed lineup stored by watcher
+    method1_pick_in = {
+        "side":    pick.get("side"),
+        "leg":     "ML",
+        "tier":    pick.get("ml_units"),
+        "model_p": pick.get("model_p"),
+    }
+
+    # 4. Call gate — fail-safe: any exception -> treat as OK (no demote).
+    #    A broken gate must never lose a Method 1 pick.
+    try:
+        m2_result = lineup_gate_fn(game, lineups, stats, method1_pick_in)
+    except Exception as exc:
+        print(f"[M2 ERROR] {model} {game_id} -- {exc}")
+        m2_result = {
+            "game_id":        game_id,
+            "lineup_verdict": "OK",
+            "lineup_lean":    "error-fallback",
+            "reason":         f"gate exception: {exc}",
+            "data_coverage":  {},
+        }
+
+    lineup_verdict = m2_result.get("lineup_verdict", "OK")
+    if lineup_verdict not in ("OK", "CAP", "PASS"):
+        # Defensive: non-standard verdict treated as OK (fail-safe = no demote)
+        print(f"[M2 WARN]  {model} {game_id} -- non-standard lineup_verdict "
+              f"'{lineup_verdict}' -> OK")
+        lineup_verdict = "OK"
+
+    # 5. Compute hypothetical / live tiers.
+    #    dispersion_verdict was already applied in build_pick(); the pick's current
+    #    ml_units and totals_units are the pre-M2 tiers.
+    #    post_m2 applies an additional lineup_verdict demotion on top.
+    pre_ml  = pick.get("ml_units",     "PASS")
+    pre_tot = pick.get("totals_units", "PASS")
+    # dispersion_demote is a generic OK/CAP/PASS tier-demoter (named for its first caller);
+    # reused here for lineup_verdict.  Sequential demotion on this ladder is order-invariant
+    # and idempotent on killed tiers — verified 36/36 across disp × lineup × tier — so
+    # applying it once more for lineup_verdict equals most_severe(disp,lineup)-then-demote-once.
+    post_ml  = dispersion_demote(pre_ml,  lineup_verdict)
+    post_tot = dispersion_demote(pre_tot, lineup_verdict)
+
+    # 6. Shadow vs live: apply demotion only when SHADOW_MODE is False
+    if not SHADOW_MODE:
+        pick["ml_units"]     = post_ml
+        pick["totals_units"] = post_tot
+
+    # 7. Append M2 fields to the pick record.
+    #
+    #    lineup_lean: opaque colour, logged verbatim.  See docstring — do NOT parse
+    #    or branch on this field downstream; use lineup_verdict instead.
+    pick["m2_lineup_verdict"]  = lineup_verdict
+    pick["m2_lineup_lean"]     = m2_result.get("lineup_lean", "")   # opaque — never parsed
+    pick["m2_reason"]          = m2_result.get("reason", "")
+    pick["m2_data_coverage"]   = m2_result.get("data_coverage", {})
+    pick["m2_shadow_mode"]     = SHADOW_MODE
+    pick["pre_m2_ml_units"]    = pre_ml
+    pick["post_m2_ml_units"]   = post_ml
+    pick["pre_m2_tot_units"]   = pre_tot
+    pick["post_m2_tot_units"]  = post_tot
+
+    mode_tag = "SHADOW" if SHADOW_MODE else "LIVE  "
+    print(f"[M2 {mode_tag}] {model} {game_id} -- lineup_verdict={lineup_verdict} "
+          f"ml:{pre_ml}->{post_ml} tot:{pre_tot}->{post_tot}")
+
+
+# ---------------------------------------------------------------------------
 # Pick assembly
 # ---------------------------------------------------------------------------
 
@@ -907,7 +1060,7 @@ def discover_prompts(daily_dir: Path, only_model: str = None) -> list:
 def process_one(game_id: str, model: str, prompt_path: Path,
                 games_by_id: dict, daily_dir: Path, picks_path: Path,
                 processed_path: Path, processed_doc: dict,
-                dry_run: bool) -> bool:
+                dry_run: bool, sport: str = "mlb", date: str = "") -> bool:
     """
     Run the full pipeline for one game+model. Returns True if a pick was logged
     (or would be, in dry-run), False on skip/fail.
@@ -988,6 +1141,12 @@ def process_one(game_id: str, model: str, prompt_path: Path,
     # --- Edge + gate + pick assembly ---
     odds = read_best_odds(game)
     pick = build_pick(game, model, scenarios, verdict, math_out, odds)
+
+    # --- Method 2 lineup gate (demote-only; shadow mode by default) ---
+    # apply_method2 appends m2_* fields and pre/post_m2_*_units to the pick dict.
+    # In SHADOW_MODE (True by default) the live tiers are unchanged; post_m2 is
+    # hypothetical only.  glm (no v2 gate) and missing bundle both skip cleanly.
+    apply_method2(pick, game, model, sport, date)
 
     # --- Log the pick line ---
     print(f"[PICK]     {model} {game_id} -- "
@@ -1095,6 +1254,7 @@ def run_picks(sport: str, date: str, only_model: str,
                     games_by_id=games_by_id, daily_dir=daily_dir,
                     picks_path=picks_path, processed_path=processed_path,
                     processed_doc=processed_doc, dry_run=dry_run,
+                    sport=sport, date=date,
                 )
             except Exception as e:
                 # A single bad file must never kill the runner

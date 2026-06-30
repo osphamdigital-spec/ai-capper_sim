@@ -1,0 +1,47 @@
+{
+  "sources": [
+    {
+      "name": "bullpen_fatigue",
+      "origin": "static",
+      "fields": [
+        "appearances_6d",
+        "season_IP",
+        "SwStr%"
+      ],
+      "grain": "player",
+      "static_file": "Bullpen.txt"
+    },
+    {
+      "name": "splits_lhp",
+      "origin": "static",
+      "fields": [
+        "wRC+",
+        "wOBA",
+        "PA"
+      ],
+      "grain": "player",
+      "static_file": "splits_vs_LHP.txt"
+    },
+    {
+      "name": "splits_rhp",
+      "origin": "static",
+      "fields": [
+        "wRC+",
+        "wOBA",
+        "PA"
+      ],
+      "grain": "player",
+      "static_file": "splits_vs_RHP.txt"
+    },
+    {
+      "name": "lineup_status",
+      "origin": "static",
+      "fields": [
+        "status",
+        "slot"
+      ],
+      "grain": "player",
+      "static_file": "lineup_tracker.txt"
+    }
+  ]
+}

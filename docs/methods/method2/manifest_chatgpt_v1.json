@@ -1,0 +1,72 @@
+{
+  "sources": [
+    {
+      "name": "splits_vs_LHP",
+      "origin": "static",
+      "fields": [
+        "team",
+        "player_name",
+        "wRC+",
+        "wOBA",
+        "AVG",
+        "SLG",
+        "PA"
+      ],
+      "grain": "player",
+      "static_file": "splits_vs_LHP.txt"
+    },
+    {
+      "name": "splits_vs_RHP",
+      "origin": "static",
+      "fields": [
+        "team",
+        "player_name",
+        "wRC+",
+        "wOBA",
+        "AVG",
+        "SLG",
+        "PA"
+      ],
+      "grain": "player",
+      "static_file": "splits_vs_RHP.txt"
+    },
+    {
+      "name": "lineup_tracker",
+      "origin": "static",
+      "fields": [
+        "team",
+        "player_name",
+        "game_date",
+        "flag"
+      ],
+      "grain": "player",
+      "static_file": "lineup_tracker.txt"
+    },
+    {
+      "name": "Bullpen",
+      "origin": "static",
+      "fields": [
+        "team",
+        "player_name",
+        "appearances_last_6d",
+        "K%",
+        "BB%"
+      ],
+      "grain": "player",
+      "static_file": "Bullpen.txt"
+    },
+    {
+      "name": "pitchers_xfip_siera",
+      "origin": "static",
+      "fields": [
+        "team",
+        "player_name",
+        "xFIP",
+        "gmLI",
+        "Stuff+"
+      ],
+      "grain": "player",
+      "static_file": "pitchers_xfip_siera.txt"
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "sources": [
+    {
+      "name": "splits_vs_lhp",
+      "origin": "static",
+      "fields": [
+        "wRC+",
+        "OPS",
+        "PA",
+        "AVG"
+      ],
+      "grain": "player",
+      "static_file": "splits_vs_LHP.txt"
+    },
+    {
+      "name": "splits_vs_rhp",
+      "origin": "static",
+      "fields": [
+        "wRC+",
+        "OPS",
+        "PA",
+        "AVG"
+      ],
+      "grain": "player",
+      "static_file": "splits_vs_RHP.txt"
+    },
+    {
+      "name": "lineup_tracker",
+      "origin": "static",
+      "fields": [
+        "status",
+        "flag"
+      ],
+      "grain": "player",
+      "static_file": "lineup_tracker.txt"
+    },
+    {
+      "name": "pitchers_stats",
+      "origin": "static",
+      "fields": [
+        "SIERA",
+        "xFIP",
+        "K-BB%"
+      ],
+      "grain": "player",
+      "static_file": "pitchers_xfip_siera.txt"
+    }
+  ]
+}

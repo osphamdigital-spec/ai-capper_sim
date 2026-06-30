@@ -257,6 +257,154 @@ def write_block_atomic(path: Path, text: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Method 2 calibration -- raw per-verdict-bucket numbers, shadow-mode focus.
+#
+# DESIGN RULES (same as Method 1 calibration):
+#   - RAW NUMBERS ONLY. No verdicts, no flags, no "M2 is working / not working."
+#   - Each model sees ONLY its own numbers. No cross-model leakage.
+#   - n==0 or n < MIN_SAMPLE -> skip entirely (same noise-floor gate).
+#   - Missing m2_lineup_verdict on a graded entry -> skip that entry silently.
+#
+# WHAT IS MEASURED:
+#   Per m2_lineup_verdict bucket (OK / CAP / PASS):
+#     n, W-L record, winshare, units_net at pre_m2 tier (actual live result), and
+#     units_net the pick WOULD have scored at post_m2 tier (the shadow counterfactual).
+#   data_coverage summary per bucket: mean hitters_resolved, count of picks where
+#     key_sources_missing was non-empty.  Surfaces "OK from no data" vs "OK from data".
+# ---------------------------------------------------------------------------
+
+# STAKE table for the counterfactual post_m2 unit scaling.
+# If pre_m2 staked X units and the result profit was P, then the post_m2
+# hypothetical profit is P * (STAKE[post] / STAKE[pre]) -- works for 3u->1u,
+# 3u->PASS (0 stake = killed), 1u->PASS.
+M2_STAKE = {"3u": 3.0, "1u": 1.0, "LEAN": 0.0, "PASS": 0.0}
+
+
+def _m2_hypothetical_profit(actual_profit, pre_label: str, post_label: str) -> float:
+    """
+    Scale actual ML profit from the pre-M2 stake to what it would have been
+    at the post-M2 stake.  A killed pick (post=PASS) earns 0.
+    """
+    pre_stake  = M2_STAKE.get(pre_label,  0.0)
+    post_stake = M2_STAKE.get(post_label, 0.0)
+    if actual_profit is None or pre_stake <= 0:
+        return 0.0
+    return float(actual_profit) * post_stake / pre_stake
+
+
+def new_m2_bucket() -> dict:
+    """Empty accumulator for one m2_lineup_verdict bucket."""
+    return {
+        "n": 0, "wins": 0, "losses": 0,
+        "units_pre":  0.0,   # sum of actual ML profit at pre_m2 tier
+        "units_post": 0.0,   # sum of hypothetical ML profit at post_m2 tier
+        "risked_pre":  0.0,
+        "risked_post": 0.0,
+        "hitters_resolved": [],  # list of ints for mean
+        "missing_sources":  0,   # count of picks where key_sources_missing is non-empty
+    }
+
+
+def aggregate_model_m2(graded_lists: list) -> dict:
+    """
+    Build one model's M2 calibration tallies from its graded arrays.
+
+    Reads from each graded entry:
+      m2_lineup_verdict, pre_m2_ml_units, post_m2_ml_units,
+      ml_result, ml_profit, m2_data_coverage.
+    Entries without m2_lineup_verdict are skipped (pre-M2 picks or glm).
+    """
+    buckets = {v: new_m2_bucket() for v in ("OK", "CAP", "PASS")}
+    total_m2 = 0
+
+    for graded in graded_lists:
+        for g in graded:
+            verdict = g.get("m2_lineup_verdict")
+            if verdict not in ("OK", "CAP", "PASS"):
+                continue   # pre-M2 pick or missing field; skip
+            ml_result = g.get("ml_result")
+            if ml_result not in ("win", "loss"):
+                continue   # no graded ML leg to measure
+
+            pre  = g.get("pre_m2_ml_units",  "PASS")
+            post = g.get("post_m2_ml_units", "PASS")
+            profit = g.get("ml_profit")
+
+            b = buckets[verdict]
+            b["n"] += 1
+            if ml_result == "win":
+                b["wins"]   += 1
+            else:
+                b["losses"] += 1
+
+            # Pre-M2 (actual live result — shadow mode didn't change the stake)
+            b["units_pre"]  += float(profit) if profit is not None else 0.0
+            b["risked_pre"] += M2_STAKE.get(pre, 0.0)
+
+            # Post-M2 (hypothetical counterfactual)
+            hyp = _m2_hypothetical_profit(profit, pre, post)
+            b["units_post"]  += hyp
+            b["risked_post"] += M2_STAKE.get(post, 0.0)
+
+            # data_coverage summary
+            cov = g.get("m2_data_coverage") or {}
+            hr  = cov.get("hitters_resolved")
+            if hr is not None:
+                b["hitters_resolved"].append(int(hr))
+            if cov.get("key_sources_missing"):
+                b["missing_sources"] += 1
+
+            total_m2 += 1
+
+    return {"buckets": buckets, "total_m2": total_m2}
+
+
+def render_m2_block(model: str, agg: dict, n_slates: int, date_range: str) -> str:
+    """
+    Render the Method 2 shadow-mode calibration block for one model.
+    Numbers only -- model decides what, if anything, to change.
+    """
+    lines = []
+    lines.append(f"METHOD 2 SHADOW DATA -- {model} -- last {n_slates} slates ({date_range})")
+    lines.append(f"Sample: {agg['total_m2']} ML legs with m2_lineup_verdict")
+    lines.append("By m2_lineup_verdict bucket:")
+
+    for label in ("OK", "CAP", "PASS"):
+        b = agg["buckets"][label]
+        n = b["n"]
+        if n == 0:
+            lines.append(f"  {label:<6}  n=0")
+            continue
+
+        # Win-loss record and winshare (same formatters as M1)
+        record = f"{b['wins']}-{b['losses']}"
+        ws     = fmt_winshare(b["wins"], n)
+
+        # Pre-M2: actual live units (shadow = pre is what was really bet)
+        u_pre  = fmt_units(b["units_pre"])
+        roi_pre = fmt_roi(b["units_pre"], b["risked_pre"])
+
+        # Post-M2: counterfactual -- what would units have been if M2 demote had applied
+        u_post   = fmt_units(b["units_post"])
+        roi_post = fmt_roi(b["units_post"], b["risked_post"])
+
+        # data_coverage summary
+        hr_vals = b["hitters_resolved"]
+        mean_hr = f"{sum(hr_vals)/len(hr_vals):.1f}" if hr_vals else "na"
+        miss    = b["missing_sources"]
+
+        lines.append(
+            f"  {label:<6}  n={n} record={record} winshare={ws} "
+            f"units_pre={u_pre} roi_pre={roi_pre} "
+            f"units_post={u_post} roi_post={roi_post} "
+            f"mean_hitters_resolved={mean_hr} picks_missing_sources={miss}"
+        )
+
+    lines.append("(end of M2 data)")
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 def build_calibration(sport: str, date: str, only_model: str,
@@ -324,14 +472,29 @@ def build_calibration(sport: str, date: str, only_model: str,
 
         block = render_block(model, agg, n_slates, date_range)
 
+        # --- Method 2 shadow block (appended to the same calibration file) ---
+        # Same discipline: raw numbers only, no verdicts, per-model isolation.
+        # Skipped gracefully when no picks have m2_lineup_verdict (pre-M2 slates).
+        m2_agg = aggregate_model_m2(graded_lists)
+        m2_block = ""
+        if m2_agg["total_m2"] == 0:
+            print(f"[CALIB]  {model} -- no M2 picks in window -- M2 block skipped")
+        elif m2_agg["total_m2"] < MIN_SAMPLE:
+            print(f"[CALIB]  {model} -- only {m2_agg['total_m2']} M2 picks "
+                  f"(< {MIN_SAMPLE} min) -- M2 block skipped")
+        else:
+            m2_block = "\n" + render_m2_block(model, m2_agg, n_slates, date_range)
+
+        full_block = block + m2_block
+
         if dry_run:
             print(f"[CALIB]  {model} -- {n} bets over {n_slates} slates -> block (dry-run, not written)")
             print("-" * 60)
-            print(block, end="")
+            print(full_block, end="")
             print("-" * 60 + "\n")
         else:
             out_path = out_dir / f"{model}_calibration_{date}.txt"
-            write_block_atomic(out_path, block)
+            write_block_atomic(out_path, full_block)
             print(f"[CALIB]  {model} -- {n} bets over {n_slates} slates -> "
                   f"{out_path.relative_to(root)}")
 

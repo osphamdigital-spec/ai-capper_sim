@@ -1,0 +1,51 @@
+{
+  "sources": [
+    {
+      "name": "lineup_tracker",
+      "origin": "static",
+      "fields": [
+        "name",
+        "date",
+        "slot",
+        "flag"
+      ],
+      "grain": "player",
+      "static_file": "lineup_tracker.txt"
+    },
+    {
+      "name": "splits_vs_LHP",
+      "origin": "static",
+      "fields": [
+        "name",
+        "wOBA",
+        "wRC+",
+        "PA"
+      ],
+      "grain": "player",
+      "static_file": "splits_vs_LHP.txt"
+    },
+    {
+      "name": "splits_vs_RHP",
+      "origin": "static",
+      "fields": [
+        "name",
+        "wOBA",
+        "wRC+",
+        "PA"
+      ],
+      "grain": "player",
+      "static_file": "splits_vs_RHP.txt"
+    },
+    {
+      "name": "bullpen",
+      "origin": "static",
+      "fields": [
+        "team",
+        "bullpen_ip_last_6d",
+        "reliever_count_3d"
+      ],
+      "grain": "team",
+      "static_file": "Bullpen.txt"
+    }
+  ]
+}

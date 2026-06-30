@@ -1,0 +1,70 @@
+{
+  "sources": [
+    {
+      "name": "probable_starters",
+      "origin": "mlb_api",
+      "fields": [
+        "team_id",
+        "full_name",
+        "pitch_hand"
+      ],
+      "grain": "player"
+    },
+    {
+      "name": "lineup_tracker",
+      "origin": "static",
+      "fields": [
+        "player_name",
+        "game_date",
+        "batting_slot",
+        "flags",
+        "team_id"
+      ],
+      "grain": "player",
+      "static_file": "lineup_tracker.txt"
+    },
+    {
+      "name": "bullpen",
+      "origin": "static",
+      "fields": [
+        "player_name",
+        "appearances_last_6d",
+        "gmLI",
+        "ERA",
+        "IP",
+        "K%",
+        "BB%",
+        "SwStr%",
+        "team_id"
+      ],
+      "grain": "player",
+      "static_file": "Bullpen.txt"
+    },
+    {
+      "name": "vs_lhp",
+      "origin": "static",
+      "fields": [
+        "player_name",
+        "PA",
+        "wOBA",
+        "wRC+",
+        "team_id"
+      ],
+      "grain": "player",
+      "static_file": "splits_vs_LHP.txt"
+    },
+    {
+      "name": "vs_rhp",
+      "origin": "static",
+      "fields": [
+        "player_name",
+        "PA",
+        "wOBA",
+        "wRC+",
+        "team_id"
+      ],
+      "grain": "player",
+      "static_file": "splits_vs_RHP.txt"
+    }
+  ]
+}
