@@ -38,8 +38,10 @@ FINAL_STATES = {"Final", "Game Over", "Completed Early"}
 # Stake size in units per stake label. LEAN = recorded but 0 units staked.
 STAKE = {"3u": 3.0, "1u": 1.0, "LEAN": 0.0}
 
-# Totals price is not captured at fire in the v3 pick schema. Use the games.json
-# best-available totals price when present; otherwise assume standard -110 juice.
+# Totals price IS captured at fire (run_picks writes totals_over_price/
+# totals_under_price onto each pick), and totals_price() prefers it. This default
+# is only the last-resort fallback if both the fire price and the games.json
+# best-available price are missing -- standard -110 juice.
 DEFAULT_TOTALS_PRICE = -110
 
 
@@ -279,6 +281,12 @@ def grade_picks(sport: str, date: str, only_model: str, no_clv: bool):
         game    = games_by_id.get(gid)
         bucket  = model_bucket(model)
 
+        # Capture the designated best bet BEFORE any non-final skip, so a best bet
+        # whose game has not gone final yet still appears in the footer (its result
+        # fills in on a later grading run). Designation happens at pick time, not here.
+        if pick.get("best_bet"):
+            best_bet_row = pick
+
         away_score = home_score = None
         is_final   = False
         if game:
@@ -355,9 +363,6 @@ def grade_picks(sport: str, date: str, only_model: str, no_clv: bool):
         }
         bucket["graded"].append(graded)
 
-        if pick.get("best_bet"):
-            best_bet_row = pick
-
         ml_s  = f"ML {pick.get('side')} {pick.get('ml_units')} {ml_result}" if ml else "ML --"
         tot_s = (f"TOT {pick.get('totals_side')} {pick.get('totals_units')} {tot_result}"
                  if tot else "TOT --")
@@ -429,11 +434,30 @@ def print_leaderboard(sport, date, stats, best_bet_row, only_model):
         rank += 1
 
     for m in no_pick:
-        note = " (not yet configured)" if m == "glm" else " (no picks)"
-        print(f"  {rank:<5} {m:<10} {'--':>3} {'--':>3} {'--':>7} {'--':>7} {'--':>7}{note}")
+        # glm has no API wired yet -> "not yet active". A configured model that simply
+        # made no plays on this slate -> "no picks". Kept distinct so a quiet slate on a
+        # live model is never misread as a broken config.
+        note = "-- not yet active" if m == "glm" else "-- no picks"
+        print(f"  {rank:<5} {m:<10} {'--':>3} {'--':>3} {'--':>7} {'--':>7} {'--':>7}  {note}")
         rank += 1
 
     print(f"{'='*60}")
+
+    # Gate-source tally across every graded pick: "model" = the model's own parsed gate
+    # was used; "fallback" = the universal fallback gate (model gate absent/unparseable).
+    gate_counts = {}
+    for s in stats.values():
+        for g in s["graded"]:
+            gu = g.get("gate_used", "unknown")
+            gate_counts[gu] = gate_counts.get(gu, 0) + 1
+    # Render model first, then fallback, then any other labels -- e.g. "6 model / 1 fallback".
+    parts = []
+    for label in ("model", "fallback"):
+        if label in gate_counts:
+            parts.append(f"{gate_counts.pop(label)} {label}")
+    for label, n in sorted(gate_counts.items()):
+        parts.append(f"{n} {label}")
+    print(f"  gate: {' / '.join(parts) if parts else 'none'}")
 
     if best_bet_row:
         bb = best_bet_row

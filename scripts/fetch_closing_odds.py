@@ -146,10 +146,11 @@ def api_get(url: str, params: dict):
 # ---------------------------------------------------------------------------
 # Parse one event into a compact closing-line record
 # ---------------------------------------------------------------------------
-def parse_closing(event: dict) -> dict:
+def parse_closing(event: dict, sport: str) -> dict:
     """
     Build the closing snapshot for one TheOddsAPI event.
     Consensus = median across books (robust to one stray book). Validated prices only.
+    sport is threaded through (never hardcoded) so the record labels the right sport.
     """
     away_name = event["away_team"]
     home_name = event["home_team"]
@@ -184,7 +185,7 @@ def parse_closing(event: dict) -> dict:
 
     record = {
         "game_id":     event["id"],          # TheOddsAPI id == our game_id join key
-        "sport":       "mlb",
+        "sport":       sport,
         "date_et":     utc_to_et_date(event["commence_time"]),
         "captured_at": now_utc(),
         "away_abbr":   get_abbr(away_name),
@@ -253,7 +254,7 @@ def fetch_closing_odds(sport: str = "mlb", date: str = None, game_id: str = None
         if game_id and event["id"] != game_id:
             continue
 
-        record  = parse_closing(event)
+        record  = parse_closing(event, sport)
         out_dir = root / "daily" / sport / target_date / record["game_id"]
         out_dir.mkdir(parents=True, exist_ok=True)
         out_path = out_dir / "closing_odds.json"
