@@ -10,5 +10,4 @@ opus
 gemini
 deepseek
 qwen
-grok
 glm

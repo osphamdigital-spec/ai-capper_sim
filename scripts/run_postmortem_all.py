@@ -38,7 +38,7 @@ PROJECT_ROOT = SCRIPTS_DIR.parent
 
 # All 7 active models are API-connected. Run sequentially to avoid rate-limit collisions.
 # opus, fable use the Anthropic SDK (CLAUDE_API_KEY).
-AUTOMATED_MODELS = ["grok", "chatgpt", "deepseek", "kimi", "qwen", "gemini", "opus"]
+AUTOMATED_MODELS = ["chatgpt", "deepseek", "kimi", "qwen", "gemini", "opus"]
 
 # Seconds to wait before retrying a failed model.
 RETRY_DELAY = 90
