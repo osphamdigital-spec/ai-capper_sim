@@ -92,13 +92,13 @@ kimi, chatgpt, opus, gemini, deepseek, qwen, glm
 
 Mark. Show before you run; one step at a time; comment code for learning; sport/date always parameters never hardcoded.
 
-## BUILD ORDER (Step 3 is current — transport seam)
+## BUILD ORDER (Step 5 is current — JSON scenario parser)
 
 1. ✓ repo + structure + roster
 2. ✓ method-authoring round — 7/7 methods locked & verified
-3. [ ] [CURRENT] build_prompt.py JIT single-fire — transport seam unbuilt (MODEL_TRANSPORT all commented out); decide native SDKs vs. single gateway before implementing
-4. [ ] trigger fork of run_lineup_watcher.py
-5. [ ] JSON scenario parser
+3. ✓ build_prompt.py JIT single-fire — Option B confirmed; build_prompt.py assembles only; run_picks.py owns all API dispatch
+4. ✓ trigger fork of run_lineup_watcher.py — watcher polls MLB API, clusters by T-60, fires build_prompt() per game×model; dry-run verified 14 games / 7 models
+5. [ ] [CURRENT] JSON scenario parser
 6. [ ] grade/CLV reuse
 7. [ ] post-mortem + raw per-bucket calibration
 
