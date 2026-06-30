@@ -1,0 +1,241 @@
+{
+  "_description": "AI Capper v2 — API call settings for all active models. Source of truth: scripts/query_model.py. Last updated: 2026-06-29.",
+  "_modes": {
+    "picks": "Daily pre-game pick generation call",
+    "postmortem": "Post-game review and analysis call"
+  },
+  "models": {
+    "grok": {
+      "label": "Grok (xAI)",
+      "default_model_id": "grok-4.3",
+      "env_model_override": "GROK_MODEL",
+      "api_key_env": "XAI_API_KEY",
+      "provider": "xAI",
+      "sdk": "openai (base_url override)",
+      "base_url": "https://api.x.ai/v1",
+      "api_style": "Responses API (/v1/responses)",
+      "timeout_seconds": 3600,
+      "web_search": true,
+      "picks": {
+        "max_output_tokens": 16000,
+        "reasoning_effort": "high",
+        "web_search": true
+      },
+      "postmortem": {
+        "max_output_tokens": 16000,
+        "reasoning_effort": "medium",
+        "web_search": false
+      },
+      "notes": "Uses Responses API (not Chat Completions). reasoning_effort raised to 'high' for picks (full slate warrants deep reasoning). 3600s timeout due to long reasoning calls."
+    },
+    "chatgpt": {
+      "label": "ChatGPT (OpenAI)",
+      "default_model_id": "gpt-5.4",
+      "env_model_override": "CHATGPT_MODEL",
+      "api_key_env": "OPENAI_API_KEY",
+      "provider": "OpenAI",
+      "sdk": "openai (default base_url)",
+      "base_url": "https://api.openai.com/v1",
+      "api_style": "Responses API (/v1/responses)",
+      "timeout_seconds": null,
+      "web_search": false,
+      "picks": {
+        "max_output_tokens": 16000,
+        "reasoning_effort": "medium",
+        "web_search": false
+      },
+      "postmortem": {
+        "max_output_tokens": 8000,
+        "reasoning_effort": "low",
+        "web_search": false
+      },
+      "notes": "Web search was disabled — it consumed the full token budget before picks output could be written (token exhaustion). 16000 tokens needed for picks because reasoning tokens share the same budget."
+    },
+    "deepseek": {
+      "label": "DeepSeek",
+      "default_model_id": "deepseek-v4-pro",
+      "env_model_override": "DEEPSEEK_MODEL",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "provider": "DeepSeek",
+      "sdk": "openai (base_url override)",
+      "base_url": "https://api.deepseek.com",
+      "api_style": "Chat Completions",
+      "timeout_seconds": null,
+      "web_search": false,
+      "picks": {
+        "max_tokens": 32000,
+        "reasoning_effort": "high",
+        "thinking": "enabled",
+        "extra_body": { "thinking": { "type": "enabled" } }
+      },
+      "postmortem": {
+        "max_tokens": 16000,
+        "reasoning_effort": "high",
+        "thinking": "enabled",
+        "extra_body": { "thinking": { "type": "enabled" } }
+      },
+      "reasoning_effort_mapping": {
+        "none": "thinking disabled",
+        "low": "mapped to high (DeepSeek coerces low/medium -> high)",
+        "medium": "mapped to high (DeepSeek coerces low/medium -> high)",
+        "high": "high",
+        "xhigh": "max"
+      },
+      "notes": "Chat Completions API. Only accepts 'high' or 'max' reasoning_effort. Thinking is enabled via extra_body. 32000 token ceiling is the deepseek-v4-pro output max. Reasoning tokens consume part of the shared budget."
+    },
+    "kimi": {
+      "label": "Kimi (Moonshot AI)",
+      "default_model_id": "kimi-k2.6",
+      "env_model_override": "KIMI_MODEL",
+      "api_key_env": "MOONSHOT_API_KEY",
+      "provider": "Moonshot AI",
+      "sdk": "openai (base_url override)",
+      "base_url": "https://api.moonshot.ai/v1",
+      "api_style": "Chat Completions (streaming required)",
+      "timeout_seconds": null,
+      "web_search": false,
+      "picks": {
+        "max_tokens": 64000,
+        "thinking": "enabled",
+        "extra_body": { "thinking": { "type": "enabled" } },
+        "stream": true,
+        "stream_options": { "include_usage": true }
+      },
+      "postmortem": {
+        "max_tokens": 64000,
+        "thinking": "enabled",
+        "extra_body": { "thinking": { "type": "enabled" } },
+        "stream": true,
+        "stream_options": { "include_usage": true }
+      },
+      "reasoning_effort_mapping": {
+        "any_except_none": "thinking enabled",
+        "none": "thinking disabled"
+      },
+      "notes": "max_tokens is a SHARED budget for reasoning_content + content. On a 15-game slate, reasoning can consume 25k-30k tokens. 64000 gives enough room for thinking + structured output. Streaming is required — non-streaming calls time out during long reasoning phases. stream_options include_usage=True needed to get token counts in the final chunk."
+    },
+    "qwen": {
+      "label": "Qwen (Alibaba Cloud)",
+      "default_model_id": "qwen3.7-max",
+      "env_model_override": "QWEN_MODEL",
+      "api_key_env": "DASHSCOPE_API_KEY",
+      "provider": "Alibaba Cloud (DashScope)",
+      "sdk": "openai (base_url override)",
+      "base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+      "api_style": "Chat Completions",
+      "timeout_seconds": null,
+      "web_search": false,
+      "picks": {
+        "max_tokens": 16000,
+        "thinking": "enabled",
+        "extra_body": { "enable_thinking": true }
+      },
+      "postmortem": {
+        "max_tokens": 8000,
+        "thinking": "enabled",
+        "extra_body": { "enable_thinking": true }
+      },
+      "reasoning_effort_mapping": {
+        "any_except_none": "thinking enabled (enable_thinking: true)",
+        "none": "thinking disabled (enable_thinking: false)"
+      },
+      "notes": "International DashScope endpoint (Singapore). qwen3.7-max does not accept temperature or other sampling params. Thinking is binary on/off via extra_body enable_thinking. No reasoning_effort levels."
+    },
+    "gemini": {
+      "label": "Gemini (Google)",
+      "default_model_id": "gemini-3.5-flash",
+      "env_model_override": "GEMINI_MODEL",
+      "api_key_env": "GEMINI_API_KEY",
+      "provider": "Google",
+      "sdk": "openai (base_url override, compat layer)",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+      "api_style": "Chat Completions (OpenAI-compatible layer)",
+      "timeout_seconds": null,
+      "web_search": false,
+      "picks": {
+        "max_tokens": 16000,
+        "reasoning_effort": "medium"
+      },
+      "postmortem": {
+        "max_tokens": 8000,
+        "reasoning_effort": "medium"
+      },
+      "reasoning_effort_mapping": {
+        "none": "param omitted (Gemini 3 cannot disable thinking)",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "capped at high"
+      },
+      "notes": "OpenAI-compat layer — no web search available via this endpoint. Gemini 3.5 Flash maps reasoning_effort to thinkingLevel. Cannot disable thinking — 'none' omits the param entirely. 16000 tokens needed for picks (truncates on large slates at 8000). Post-mortem raised from 'low' to 'medium' — 'low' produced thin, 503-prone responses."
+    },
+    "opus": {
+      "label": "Claude Opus (Anthropic)",
+      "default_model_id": "claude-opus-4-8",
+      "env_model_override": "OPUS_MODEL",
+      "api_key_env": "CLAUDE_API_KEY",
+      "provider": "Anthropic",
+      "sdk": "anthropic (native SDK, not openai-compat)",
+      "base_url": "https://api.anthropic.com",
+      "api_style": "Messages API (streaming)",
+      "timeout_seconds": null,
+      "web_search": false,
+      "picks": {
+        "max_tokens": 16000,
+        "thinking": "disabled",
+        "prompt_caching": true,
+        "cache_control": "ephemeral on system block"
+      },
+      "postmortem": {
+        "max_tokens": 8000,
+        "thinking": "disabled",
+        "prompt_caching": true,
+        "cache_control": "ephemeral on system block"
+      },
+      "notes": "Uses native Anthropic SDK (not openai-compat) to enable prompt caching on the system block. Streaming is used — required for requests that may exceed 10 minutes. Thinking is disabled for Opus picks (no thinking_budget set). Reasoning tokens are NOT exposed separately by the Anthropic API."
+    },
+    "fable": {
+      "label": "Claude Fable (Anthropic)",
+      "default_model_id": "claude-fable-5",
+      "env_model_override": "FABLE_MODEL",
+      "api_key_env": "CLAUDE_API_KEY",
+      "provider": "Anthropic",
+      "sdk": "anthropic (native SDK, not openai-compat)",
+      "base_url": "https://api.anthropic.com",
+      "api_style": "Messages API (streaming)",
+      "timeout_seconds": null,
+      "web_search": false,
+      "picks": {
+        "max_tokens": 16000,
+        "thinking": "enabled if thinking_budget set",
+        "prompt_caching": true,
+        "cache_control": "ephemeral on system block"
+      },
+      "postmortem": {
+        "max_tokens": 8000,
+        "thinking": "disabled",
+        "prompt_caching": true,
+        "cache_control": "ephemeral on system block"
+      },
+      "notes": "Same Anthropic SDK path as Opus. Fable 5 may return a ThinkingBlock before the TextBlock — code walks content blocks to find the first with a .text attribute. Grouped with Opus under ANTHROPIC_MODELS constant."
+    }
+  },
+  "shared_defaults": {
+    "default_max_output_tokens_fallback": 8000,
+    "retry_attempts": 3,
+    "retry_delays_seconds": [10, 30],
+    "valid_reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
+    "default_reasoning_effort_picks": "medium",
+    "default_reasoning_effort_postmortem": "low",
+    "transient_errors_retried": ["429 RateLimitError", "APITimeoutError", "APIConnectionError", "5xx APIStatusError"],
+    "permanent_errors_no_retry": ["401 AuthenticationError", "400/403/404 client errors"]
+  },
+  "deprecated": {
+    "sonnet": {
+      "label": "Claude Sonnet (Anthropic)",
+      "status": "deprecated 2026-06-22",
+      "default_model_id": "claude-sonnet-4-6",
+      "notes": "Dispatch branch removed from query_model.py. Method docs retained in docs/methods/."
+    }
+  }
+}
