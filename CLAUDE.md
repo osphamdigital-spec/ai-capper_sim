@@ -92,15 +92,15 @@ kimi, chatgpt, opus, gemini, deepseek, qwen, glm
 
 Mark. Show before you run; one step at a time; comment code for learning; sport/date always parameters never hardcoded.
 
-## BUILD ORDER (Step 5 is current — JSON scenario parser)
+## BUILD ORDER (ALL STEPS COMPLETE)
 
 1. ✓ repo + structure + roster
 2. ✓ method-authoring round — 7/7 methods locked & verified
 3. ✓ build_prompt.py JIT single-fire — Option B confirmed; build_prompt.py assembles only; run_picks.py owns all API dispatch
 4. ✓ trigger fork of run_lineup_watcher.py — watcher polls MLB API, clusters by T-60, fires build_prompt() per game×model; dry-run verified 14 games / 7 models
-5. [ ] [CURRENT] JSON scenario parser
-6. [ ] grade/CLV reuse
-7. [ ] post-mortem + raw per-bucket calibration
+5. ✓ JSON scenario parser — run_picks.py; 3-tier contract validation (HARD FAIL/NORMALIZE/WARN); money-safe weight band 0.99–1.01
+6. ✓ grade/CLV — grade_picks.py + fetch_closing_odds.py; gate_used tally; best_bet hoisted above non-final continue; sport param threaded
+7. ✓ post-mortem + raw per-bucket calibration — build_calibration.py; no API, no verdicts, numbers only; 19/19 verified
 
 ## METHOD-DOC REVIEW OUTPUT FORMAT
 
