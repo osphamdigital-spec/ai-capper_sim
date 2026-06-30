@@ -17,6 +17,11 @@ kimi, opus, chatgpt have secondary gate logic (FLB deductions, consensus/sweep u
 model_p floors, price ceilings, key-number/weather downgrades) in prose only — not yet
 auto-parsed by run_picks.py. Revisit once transport is unblocked.
 
+## GLM API (blocks glm firing)
+GLM (GLM 5.2) API connection not yet set up — model_id, api_key_env, base_url, max_tokens,
+and thinking on/off are all unconfirmed. build_prompt.py raises NotImplementedError if glm
+is requested. Do not fire glm until this is resolved.
+
 ## Backtest data
 Paid service, not yet sourced. Never fabricate or reconstruct lines. Defer until a desk
 shows win-prediction accuracy > ~54%.
