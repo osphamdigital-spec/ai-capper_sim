@@ -72,3 +72,26 @@ key-number and weather downgrades — are NOT yet executed by run_picks. Two uni
 baked into the appended lines: kimi bets no 3u totals (encoded 3u>=99, unreachable); grok
 defines totals edge as % of line, converted to raw runs at a nominal 8.5 line (6.5/3.8/2.2%
 -> 0.55/0.32/0.19 runs).
+
+**2026-06-30** | build step 2 (method-authoring) — opus "WINDWARD" fix
+opus v1 had model_p flat at ~0.82 regardless of edge size: three of five scenario archetypes
+always resolved winner to sign(Ea-Eb), so gap magnitude had no effect. Fixed in v2 with a
+continuous tanh weight-tilt + staggered winner thresholds on the symmetric paths. Verified:
+model_p smooth and monotonic 0.50→0.94 across a gap sweep, 9 fixture configs, 5000-game fuzz
+all pass, dispersion gate fully live (OK/CAP/PASS all reachable in correct direction).
+
+**2026-06-30** | build step 2 (method-authoring) — glm 4-round fix cycle
+R1: falsely declared Option A while running fixed arithmetic; model_p stuck at {0,1} (degenerate
+symmetric scenarios); inflated totals (mean ~11.9 vs realistic ~9); near-dead dispersion gate.
+R2: fixed Option B/model_p/totals but introduced INVERTED dispersion verdict (high variance
+labelled OK) plus tie/winner-flag rounding bug (~1% of games).
+R3: fixed direction + ties but PASS was structurally unreachable (offset SD capped below threshold).
+R4: widened offset spread; PASS now fires correctly. Final verified spread over 6000 fuzz games:
+OK 1409 / CAP 3020 / PASS 1571; 0 hard-rule failures; model_p monotonic 0.50→1.00.
+Recurring root causes now documented in REAUTHORING_PROMPT.md "COMMON FAILURE MODES".
+
+**2026-06-30** | build step 2 (method-authoring) — glm dispersion watch item (not a defect)
+glm's dispersion gate keys off winner-margin variance, so it kills/caps the closest games —
+including their totals bets — even though its stated edge is weather-driven totals. Contract-
+compliant by design (model's own choice); passes review clean. Worth checking against real ROI
+once data exists, per the "models spot their own patterns" calibration rule.

@@ -49,11 +49,6 @@ File: `docs/methods/method_{model}_sim_v1.md`
 - dispersion_verdict demotes only (CAP → max 1u, PASS → kill)
 - Best bet = highest-conviction 3u play; else logged skip
 
-**Best bet scope (Option B):** run_picks.py is a separate process from the watcher and has
-no cluster map, so "best bet" is designated as the single largest-edge 3u play **per sport+date**
-(not per cluster). Recomputed on every pick append; exactly one row in picks.json carries
-best_bet=true. Grading must read it as a per-date designation.
-
 ## HOW A PICK IS MADE (Plain)
 
 1. Model writes N weighted scenarios:
@@ -80,10 +75,11 @@ best_bet=true. Grading must read it as a per-date designation.
 - **Calibration/post-mortem injects RAW per-bucket numbers only** — no verdicts, no named-leak instructions
 - **Backtest data** (real historical confirmed lineups + pick-time/closing lines) is a PAID service NOT yet sourced — never fabricate or reconstruct lines for backtest
 
-## ROSTER (8)
+## ROSTER (7)
 
-kimi, chatgpt, opus, gemini, deepseek, qwen, grok, glm
+kimi, chatgpt, opus, gemini, deepseek, qwen, glm
 
+- grok removed: dropped from model_roster.md, scripts/config.py, run_postmortem_all.py. method_grok_sim_v1.md and dormant dispatch entries left on disk.
 - glm (GLM 5.2) replaces deprecated sonnet
 - All API, web search OFF
 - No historical records carried from v2 — fresh $10,000 bankroll per model
@@ -96,12 +92,21 @@ kimi, chatgpt, opus, gemini, deepseek, qwen, grok, glm
 
 Mark. Show before you run; one step at a time; comment code for learning; sport/date always parameters never hardcoded.
 
-## BUILD ORDER (This is step 1 of 7)
+## BUILD ORDER (Step 3 is current — transport seam)
 
-1. ✓ [CURRENT] repo + structure + roster
-2. [ ] method-authoring round
-3. [ ] build_prompt.py JIT single-fire
+1. ✓ repo + structure + roster
+2. ✓ method-authoring round — 7/7 methods locked & verified
+3. [ ] [CURRENT] build_prompt.py JIT single-fire — transport seam unbuilt (MODEL_TRANSPORT all commented out); decide native SDKs vs. single gateway before implementing
 4. [ ] trigger fork of run_lineup_watcher.py
 5. [ ] JSON scenario parser
 6. [ ] grade/CLV reuse
 7. [ ] post-mortem + raw per-bucket calibration
+
+## METHOD-DOC REVIEW OUTPUT FORMAT
+
+When reviewing a model's authored method doc, output exactly one of two things — never both:
+
+- **If fully correct:** the finished `method_{model}_sim_v1.md` file, plus one line confirming what was verified (runs clean unmodified, schema valid, mean_total realistic).
+- **If a fix is needed:** the fix prompt only — addressed to the authoring model, written to stand alone with its own context (what was tested, what the result was, why it is wrong). No separate explanation to Mark; the prompt is the explanation.
+
+**Always execute the code before deciding.** Never trust a model's self-reported validation. If the model claims it ran clean, re-run it here and verify the numbers match before producing the `.md`.
