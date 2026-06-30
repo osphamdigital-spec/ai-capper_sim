@@ -63,9 +63,25 @@ except Exception:
 # Constants
 # ---------------------------------------------------------------------------
 
-# Weight-sum tolerance band -- scenarios whose weights sum outside this fail validation.
-WEIGHT_SUM_MIN = 0.95
-WEIGHT_SUM_MAX = 1.05
+# Weight-sum tolerance band -- scenarios whose weights sum outside this HARD FAIL.
+# Kept at +/-0.01 (not the contract-literal +/-1e-6): legitimate rounding at 4dp can
+# drift past 1e-6, so the literal would reject good picks. But the sum is also a cheap
+# signal of output discipline -- a table summing to 1.04 is sloppy even if the math
+# self-normalizes -- so we stay tight at 1%. Math divides by the real weight_sum anyway.
+WEIGHT_SUM_MIN = 0.99
+WEIGHT_SUM_MAX = 1.01
+
+# Minimum scenarios per the contract HARD OUTPUT RULES.
+MIN_SCENARIOS = 3
+
+# Totals-consistency tolerance: abs(total_runs - (team_a_runs + team_b_runs)) must be <= this.
+TOTAL_CONSISTENCY_TOL = 0.01
+
+# Cosmetic caps (WARN only, never fail): decimal precision + title word count.
+MAX_RUN_DECIMALS    = 2
+MAX_WEIGHT_DECIMALS = 4
+TITLE_MIN_WORDS     = 2
+TITLE_MAX_WORDS     = 8
 
 # Fallback universal gate (used when a model's prose gate cannot be parsed).
 # Keys are lower-bound cutoffs in percentage points (ML) / runs (totals).
@@ -328,6 +344,9 @@ def dispatch_model(model: str, system: str, user: str) -> str:
             extra_body={"enable_thinking": True},
         )
 
+    # grok: DORMANT -- deprecated and removed from the roster, so the watcher never
+    # fires grok prompts. Branch kept (not deleted) per the recovery decision; it only
+    # runs if a grok prompt is somehow passed in explicitly.
     if model == "grok":
         return _call_openai_compat_su(
             base_url="https://api.x.ai/v1", api_key_env="XAI_API_KEY",
@@ -335,7 +354,13 @@ def dispatch_model(model: str, system: str, user: str) -> str:
             system=system, user=user, max_tokens=16000,
         )
 
-    # glm: not yet configured in .env -- raise a clear error if ever requested
+    # glm: in the active roster, so the watcher DOES fire glm prompts -- but the API
+    # is not configured yet (see OPEN_ITEMS.md). Fail with a legible message so the
+    # _processed.json "failed" entry explains itself instead of a generic error.
+    if model == "glm":
+        raise ValueError("GLM API not yet configured -- see OPEN_ITEMS.md "
+                         "(GLM_API_KEY, base_url, model_id, max_tokens unconfirmed)")
+
     raise ValueError(f"No API dispatch configured for model '{model}'")
 
 
@@ -386,16 +411,37 @@ def extract_scenario_json(text: str) -> dict:
     raise ValueError(f"JSON decode failed: {last_err}")
 
 
-def validate_contract(obj: dict, expected_game_id: str) -> list:
+def _decimals(x) -> int:
+    """Count decimal places in a number's plain string form (for precision warnings)."""
+    s = repr(float(x))
+    if "e" in s or "E" in s:      # scientific notation -> treat as within caps
+        return 0
+    return len(s.split(".", 1)[1]) if "." in s else 0
+
+
+def validate_contract(obj: dict, expected_game_id: str) -> tuple:
     """
-    Validate the parsed object against SCHEMA_CONTRACT.md.
-    Returns the scenarios list on success; raises ValueError(reason) on any
-    violation. Never patches or fabricates -- a bad response is rejected whole.
+    Validate the parsed object against SCHEMA_CONTRACT.md (HARD OUTPUT RULES).
+
+    Three tiers (money-safe model):
+      HARD FAIL   -> raise ValueError; the pick is rejected whole. Reserved for
+                     math-integrity rules: a violation means the numbers can't be
+                     trusted.
+      NORMALIZE   -> mutate the table (re-sort by descending weight, renumber
+                     scenario_id 1..N) and record a warning. A well-formed table
+                     in the wrong cosmetic order is still a good pick.
+      WARN        -> record a warning, change nothing. Cosmetic only (title word
+                     count, decimal precision, exact-duplicate rows, game_id echo).
+
+    Returns (scenarios, warnings). Never fabricates a value. Math is unaffected by
+    NORMALIZE because layer_b_math is a weight-sum (order-independent).
     """
+    warnings: list[str] = []
+
+    # ---- HARD FAIL: top-level structure -----------------------------------
     if not isinstance(obj, dict):
         raise ValueError("top level is not an object")
 
-    # Required top-level keys
     for key in ("game_id", "dispersion_verdict", "scenarios"):
         if key not in obj:
             raise ValueError(f"missing top-level key '{key}'")
@@ -408,6 +454,10 @@ def validate_contract(obj: dict, expected_game_id: str) -> list:
     if not isinstance(scenarios, list) or not scenarios:
         raise ValueError("scenarios is empty or not a list")
 
+    # ---- HARD FAIL: minimum count (contract requires >= 3) ----------------
+    if len(scenarios) < MIN_SCENARIOS:
+        raise ValueError(f"{len(scenarios)} scenarios, contract requires >= {MIN_SCENARIOS}")
+
     required = ("scenario_id", "title", "weight",
                 "team_a_runs", "team_b_runs", "total_runs", "winner_flag_team_a")
 
@@ -419,24 +469,89 @@ def validate_contract(obj: dict, expected_game_id: str) -> list:
             if key not in s:
                 raise ValueError(f"scenario {i} missing key '{key}'")
 
-        flag = s["winner_flag_team_a"]
-        if flag not in (0, 1):
-            raise ValueError(f"scenario {i} winner_flag_team_a={flag} not 0/1")
-
-        # Numeric fields must be numbers
+        # numeric fields must be numbers
         for nk in ("weight", "team_a_runs", "team_b_runs", "total_runs"):
             if not isinstance(s[nk], (int, float)):
                 raise ValueError(f"scenario {i} {nk} not numeric")
 
+        a   = float(s["team_a_runs"])
+        b   = float(s["team_b_runs"])
+        tot = float(s["total_runs"])
+        flag = s["winner_flag_team_a"]
+
+        # HARD FAIL: winner_flag domain
+        if flag not in (0, 1):
+            raise ValueError(f"scenario {i} winner_flag_team_a={flag} not 0/1")
+
+        # HARD FAIL: non-negative runs
+        if a < 0 or b < 0 or tot < 0:
+            raise ValueError(f"scenario {i} has a negative run value "
+                             f"(a={a}, b={b}, total={tot})")
+
+        # HARD FAIL: no ties -- checked FIRST so the consistency check below can
+        # rely on a strict inequality (a == b is impossible past this point).
+        if a == b:
+            raise ValueError(f"scenario {i} is a tie (team_a_runs == team_b_runs == {a})")
+
+        # HARD FAIL: winner_flag must agree with the runs (no epsilon -- ties are
+        # already excluded and runs are capped at 2dp, so == comparison is exact).
+        if (a > b) != (flag == 1):
+            raise ValueError(f"scenario {i} winner_flag={flag} inconsistent with "
+                             f"runs (a={a}, b={b})")
+
+        # HARD FAIL: total must equal the two team scores (within tolerance)
+        if abs(tot - (a + b)) > TOTAL_CONSISTENCY_TOL:
+            raise ValueError(f"scenario {i} total_runs={tot} != team_a+team_b={a + b:.2f} "
+                             f"(tol {TOTAL_CONSISTENCY_TOL})")
+
+        # WARN: decimal precision caps (cosmetic)
+        if _decimals(s["team_a_runs"]) > MAX_RUN_DECIMALS or \
+           _decimals(s["team_b_runs"]) > MAX_RUN_DECIMALS or \
+           _decimals(s["total_runs"]) > MAX_RUN_DECIMALS:
+            warnings.append(f"scenario {i} run value exceeds {MAX_RUN_DECIMALS} decimals")
+        if _decimals(s["weight"]) > MAX_WEIGHT_DECIMALS:
+            warnings.append(f"scenario {i} weight exceeds {MAX_WEIGHT_DECIMALS} decimals")
+
+        # WARN: title word count (cosmetic)
+        nwords = len(str(s["title"]).split())
+        if not (TITLE_MIN_WORDS <= nwords <= TITLE_MAX_WORDS):
+            warnings.append(f"scenario {i} title has {nwords} words "
+                            f"(want {TITLE_MIN_WORDS}-{TITLE_MAX_WORDS})")
+
         weight_sum += float(s["weight"])
 
+    # ---- HARD FAIL: weight sum band ---------------------------------------
     if not (WEIGHT_SUM_MIN <= weight_sum <= WEIGHT_SUM_MAX):
         raise ValueError(f"weights sum to {weight_sum:.4f}, outside "
                          f"{WEIGHT_SUM_MIN}-{WEIGHT_SUM_MAX}")
 
-    # game_id mismatch is a soft note, not a hard fail (models sometimes echo
-    # the placeholder). We trust the filename's game_id downstream.
-    return scenarios
+    # ---- WARN: exact-duplicate scenarios (differ only by weight) ----------
+    seen = {}
+    for i, s in enumerate(scenarios):
+        sig = (round(float(s["team_a_runs"]), 2), round(float(s["team_b_runs"]), 2),
+               round(float(s["total_runs"]), 2), int(s["winner_flag_team_a"]))
+        if sig in seen:
+            warnings.append(f"scenario {i} duplicates scenario {seen[sig]} "
+                            f"(identical runs + winner)")
+        else:
+            seen[sig] = i
+
+    # ---- NORMALIZE: descending weight order + sequential scenario_id ------
+    ordered = sorted(scenarios, key=lambda s: float(s["weight"]), reverse=True)
+    if ordered != scenarios:
+        warnings.append("scenarios were not in descending weight order -- re-sorted")
+    scenarios = ordered
+    for new_id, s in enumerate(scenarios, start=1):
+        if s.get("scenario_id") != new_id:
+            warnings.append(f"scenario_id renumbered to sequential ({new_id})")
+        s["scenario_id"] = new_id
+
+    # WARN: game_id echo mismatch (filename is authoritative downstream)
+    if obj.get("game_id") != expected_game_id:
+        warnings.append(f"game_id echo '{obj.get('game_id')}' != expected "
+                        f"'{expected_game_id}' (using filename)")
+
+    return scenarios, warnings
 
 
 # ---------------------------------------------------------------------------
@@ -842,14 +957,18 @@ def process_one(game_id: str, model: str, prompt_path: Path,
 
     # --- Parse + validate (Layer B contract) ---
     try:
-        obj       = extract_scenario_json(response_text)
-        scenarios = validate_contract(obj, game_id)
-        verdict   = obj["dispersion_verdict"]
+        obj                  = extract_scenario_json(response_text)
+        scenarios, warnings  = validate_contract(obj, game_id)
+        verdict              = obj["dispersion_verdict"]
     except Exception as e:
         print(f"[PARSE FAIL] {model} {game_id} -- {e}")
         if not dry_run:
             mark_failed(processed_path, processed_doc, game_id, model)
         return False
+
+    # Non-fatal contract notes (normalize/cosmetic) -- the pick still stands.
+    for w in warnings:
+        print(f"[WARN]     {model} {game_id} -- {w}")
 
     print(f"[PARSE OK] {model} {game_id} -- {len(scenarios)} scenarios, "
           f"dispersion={verdict}")
