@@ -71,6 +71,156 @@ ENTRY_FN = {
     "glm":      "handicap",
 }
 
+# ---------------------------------------------------------------------------
+# LIVE game -> INPUT_CONTRACT fire_payload translator
+#
+# KNOWN GAP (flagged 2026-07-02, not fixed here): today's fetch pipeline
+# (fetch_teamstats.py, fetch_pitchers.py, fetch_bullpen.py) does not produce
+# every field docs/INPUT_CONTRACT.md defines, and some it produces under a
+# different name/shape entirely:
+#   - runs_per_game <- rs_per_game (fetch_teamstats.py)            REAL, direct rename
+#   - starter era/fip/hand/ip <- fetch_pitchers.py                 REAL, direct rename
+#   - bullpen_ip_last_3d/7d, pen_era, pen_fip                      NOT FETCHED
+#     (fetch_bullpen.py produces a closer/taxed-reliever structure, not IP counts)
+#   - park_factor_runs/hr                                          NOT JOINED
+#     (fetch_method2_bundle.py parses the static files but only into Method 2's
+#      bundle, never into games.json/context for Method 1 to read)
+#   - wrc_plus, team_woba, team_iso, team_k_pct/bb_pct, vs_hand,
+#     starter k_pct/bb_pct/gb_pct/hr9/days_rest/gs                 NOT FETCHED
+#   - real wind_speed_mph/wind_effect encoding                     NOT FETCHED
+#     (fetch_weather.py has wind_mph/wind_dir, a different encoding)
+#
+# Per owner sign-off (2026-07-02): never fabricate a specific per-team/per-pitcher
+# number for a field with no real source. Every field below is either (a) a real
+# fetched value under a direct rename, or (b) the NEUTRAL value each Method 1 doc
+# already nominates as ITS OWN fallback for missing data (e.g. league-average FIP
+# 4.20, park factor 1.00 = neutral, "calm" wind) -- so a doc that hard-brackets a
+# key (no .get default) still gets a syntactically valid, doc-declared-neutral
+# value instead of crashing, while `available: False` is set honestly wherever a
+# doc checks it so any real fatigue/platoon/weather adjustment is correctly
+# skipped rather than silently applied to a made-up number.
+#
+# This keeps Method 1 running TODAY on real, differentiating data only for
+# runs_per_game + starter era/fip/hand/ip; every other signal is neutral until a
+# real fetch-and-join step is built (separate future work, not this seam).
+# ---------------------------------------------------------------------------
+
+LEAGUE_AVG_FIP     = 4.20   # same constant every Method 1 doc already uses as its own default
+LEAGUE_AVG_ERA     = 4.20
+LEAGUE_AVG_K_PCT   = 22.0
+LEAGUE_AVG_BB_PCT  = 8.5
+LEAGUE_AVG_GB_PCT  = 43.0
+LEAGUE_AVG_HR9     = 1.2
+LEAGUE_AVG_WOBA    = 0.315
+LEAGUE_AVG_WRC     = 100
+LEAGUE_AVG_ISO     = 0.150
+
+
+def _neutral_starter(real: dict) -> dict:
+    """One team's starter block: real era/fip/hand/ip where fetched, neutral elsewhere."""
+    return {
+        "name":       real.get("name", "DATA UNAVAILABLE"),
+        "hand":       real.get("hand", "R"),
+        "days_rest":  4,                                    # neutral -- not fetched
+        "gs":         1,                                    # neutral, non-debut default
+        "ip":         real.get("innings_pitched", 0.0) or 0.0,
+        "era":        real.get("era", LEAGUE_AVG_ERA) if real.get("era") is not None else LEAGUE_AVG_ERA,
+        "fip":        real.get("fip", LEAGUE_AVG_FIP) if real.get("fip") is not None else LEAGUE_AVG_FIP,
+        "k_pct":      LEAGUE_AVG_K_PCT,                     # not fetched -- neutral
+        "bb_pct":     LEAGUE_AVG_BB_PCT,                    # not fetched -- neutral
+        "gb_pct":     LEAGUE_AVG_GB_PCT,                    # not fetched -- neutral
+        "hr9":        LEAGUE_AVG_HR9,                       # not fetched -- neutral
+    }
+
+
+def _neutral_offense(real: dict, rs_per_game) -> dict:
+    """One team's offense block: real runs_per_game (required), neutral elsewhere."""
+    return {
+        "games":         real.get("games_played", 0) or 0,
+        "runs_per_game": rs_per_game,                       # REQUIRED, real -- see caller
+        "wrc_plus":      LEAGUE_AVG_WRC,                     # not fetched -- neutral
+        "team_woba":     LEAGUE_AVG_WOBA,                    # not fetched -- neutral
+        "team_iso":      LEAGUE_AVG_ISO,                     # not fetched -- neutral
+        "team_k_pct":    LEAGUE_AVG_K_PCT,                   # not fetched -- neutral
+        "team_bb_pct":   LEAGUE_AVG_BB_PCT,                  # not fetched -- neutral
+        "vs_hand":       {"available": False},               # not fetched -- honest skip
+    }
+
+
+def _neutral_bullpen() -> dict:
+    """No real bullpen-IP fetch exists yet -- honest skip, doc-declared neutral values."""
+    return {
+        "pen_era":             LEAGUE_AVG_ERA,
+        "pen_fip":             LEAGUE_AVG_FIP,
+        "bullpen_ip_last_3d":  0.0,
+        "bullpen_ip_last_7d":  0.0,
+        "available":           False,                        # honest -- skip fatigue adjustment
+    }
+
+
+def build_fire_payload(game: dict, slate_date: str) -> dict:
+    """
+    Translate one games.json game object (real context.* fields, whatever
+    shape today's fetch pipeline produced) into the frozen INPUT_CONTRACT
+    fire_payload shape Method 1's Section 8 functions expect.
+
+    Raises ValueError if runs_per_game is missing for either team -- that is
+    the one field this translator will not substitute a neutral value for,
+    since it is Method 1's core differentiating signal and IS genuinely
+    fetched today (fetch_teamstats.py's rs_per_game). Everything else neutral-
+    defaults per the module-level KNOWN GAP note above.
+    """
+    ctx = game.get("context", {}) or {}
+
+    away_team = ctx.get("team_away", {}) or {}
+    home_team = ctx.get("team_home", {}) or {}
+    away_rpg  = away_team.get("rs_per_game")
+    home_rpg  = home_team.get("rs_per_game")
+    if away_rpg is None or home_rpg is None:
+        raise ValueError(
+            f"{game.get('game_id')}: rs_per_game missing for "
+            f"{'away' if away_rpg is None else 'home'} team -- "
+            f"fetch_teamstats.py must run before Method 1 can fire this game"
+        )
+
+    wx = ctx.get("weather", {}) or {}
+
+    return {
+        "game_id":            game.get("game_id"),
+        "slate_date":         slate_date,
+        "stats_through_date": slate_date,   # TODO: derive slate_date - 1 day once a
+                                             # real leakage-safe loader is built (out
+                                             # of scope for live-fire wiring; see
+                                             # docs/INPUT_CONTRACT.md leakage rule).
+        "doubleheader": 0,                  # neutral -- real detection not built yet
+        "park": {
+            "stadium":          wx.get("venue", "DATA UNAVAILABLE"),
+            "park_factor_runs": 1.0,        # neutral (1.00 = neutral per INPUT_CONTRACT)
+            "park_factor_hr":   1.0,        # neutral -- not joined from fetch_method2_bundle yet
+            "roof":             wx.get("roof", "open"),
+        },
+        "weather": {
+            "temp_f":          wx.get("temp_f", 70) if wx.get("temp_f") is not None else 70,
+            "wind_speed_mph":  0,            # neutral -- real encoding not fetched (wind_mph differs)
+            "wind_effect":     "calm",       # neutral
+            "available":       False,        # honest -- skip weather adjustment
+        },
+        "team_a": {
+            "label":   "away",
+            "name":    (game.get("away") or {}).get("name", "DATA UNAVAILABLE"),
+            "starter": _neutral_starter(ctx.get("pitcher_away", {}) or {}),
+            "offense": _neutral_offense(away_team, away_rpg),
+            "bullpen": _neutral_bullpen(),
+        },
+        "team_b": {
+            "label":   "home",
+            "name":    (game.get("home") or {}).get("name", "DATA UNAVAILABLE"),
+            "starter": _neutral_starter(ctx.get("pitcher_home", {}) or {}),
+            "offense": _neutral_offense(home_team, home_rpg),
+            "bullpen": _neutral_bullpen(),
+        },
+    }
+
 
 # ---------------------------------------------------------------------------
 # Section-8 fence extraction (targets the SECTION 8 block specifically)
