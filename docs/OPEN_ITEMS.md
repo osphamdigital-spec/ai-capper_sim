@@ -1,6 +1,51 @@
 # OPEN ITEMS
 
-## STEP 3 BLOCKER — Transport seam (start here)
+## LIVE-FIRE WIRING (two-predictor pivot, current as of 2026-07-02) — start here
+
+### 1. M1 DATA GAP — BLOCKING for real-money firing
+Today's fetch pipeline does not produce, or produces under a different name/shape,
+several fields docs/INPUT_CONTRACT.md defines. `scripts/run_method1_local.py`'s
+`build_fire_payload()` neutral-defaults every one of these rather than fabricate a
+number (owner-approved 2026-07-02), which means **live Method 1 runs on a materially
+thin dataset until a real fetch-and-join step is built**:
+  - bullpen_ip_last_3d / bullpen_ip_last_7d, pen_era, pen_fip — NOT FETCHED
+    (fetch_bullpen.py produces a closer/taxed-reliever structure, not IP counts)
+  - park_factor_runs / park_factor_hr — NOT JOINED
+    (fetch_method2_bundle.py parses the static park-factor files, but only into
+    Method 2's bundle, never into games.json/context for Method 1 to read)
+  - wrc_plus, team_woba, team_iso, team_k_pct, team_bb_pct, vs_hand — NOT FETCHED
+  - starter k_pct, bb_pct, gb_pct, hr9, days_rest, gs — NOT FETCHED
+  - weather re-encoding: fetch_weather.py has wind_mph/wind_dir; INPUT_CONTRACT
+    needs wind_speed_mph/wind_effect (out_to_lf / in_from / calm etc.) — different
+    encoding, not a rename — NOT FETCHED
+  - runs_per_game (<- rs_per_game) and starter era/fip/hand/ip ARE real, fetched,
+    and used as-is (direct renames only, no substitution)
+**Not production-ready for real money until this fetch-and-join step exists.**
+
+### 2. M2 input adapter (gemini flat-key + SIERA<-fip)
+gemini's Method 2 doc declares flat, differently-named input keys (`away_lineup_wrc`,
+`home_starter_siera`, `park_factor`, `{away,home}_bp_fatigue_ip`) instead of the
+`team_a`/`team_b`/`park`/`weather` shape every other doc uses, and references SIERA
+where the contract only carries `fip`. The adapter translating fire-time payload ->
+gemini's expected shape lives in the M2 local-exec runner (never inside the frozen
+doc) — same rule as item 1's translator. qwen needs no adapter (already matches the
+shared shape).
+
+### 3. qwen M2 non-independence
+qwen's Method 2 doc produced byte-identical model_p/mean_total to its own Method 1
+doc on all 3 test fixtures (2026-07-01) — it's team-level only, doesn't use any
+lineup-level fields despite being told they're in scope. Architecturally permitted,
+but neutralizes qwen's consensus gate specifically. Watch its agreement rate in
+shadow-mode data; a targeted re-authoring pass may be warranted later.
+
+### 4. glm — no Method 2 API entry
+glm has no entry in docs/api_model_settings.json (model_id/api_key_env/base_url/
+max_tokens/thinking all unconfirmed) — dispatch_model() raises a legible error, and
+glm's Method 2 leg fails cleanly per game (caught, logged, never crashes the
+cluster). glm's Method 1 leg is unaffected — it has a Section 8 doc and runs
+locally like the other 6, no API needed.
+
+## STEP 3 BLOCKER — Transport seam (historical, pre-pivot; resolved by the live-fire wiring above)
 build_prompt.py MODEL_TRANSPORT dict has all 7 entries commented out. No JIT pipeline
 can fire until a model can be called. Decision needed: native per-provider SDKs vs. a
 single gateway. Read build_prompt.py fire()/assemble_prompt() seam before proposing —
