@@ -75,3 +75,15 @@ MODEL_ROSTER = [
 RETRY_ATTEMPTS   = 4       # total attempts (1 original + 3 retries)
 RETRY_BACKOFF_S  = [2, 4, 8]  # wait seconds between attempts 1→2, 2→3, 3→4
 HTTP_TIMEOUT_S   = 20      # seconds before a single request is aborted
+
+# ---------------------------------------------------------------------------
+# Consensus layer (layer 3) -- gates on model_p / mean_total / total_sd, the
+# three fields both predictors produce on a uniform scale. Never gates on
+# confidence (scale differs per model, e.g. chatgpt 0-100 vs others 0-1) and
+# never uses dispersion_verdict as a scaled threshold (each doc's own CAP/PASS
+# buckets are calibrated differently) -- see scripts/consensus.py.
+# ---------------------------------------------------------------------------
+
+ML_BAND          = 0.04   # max |model_p1 - model_p2| (0-1 scale) to call ML agreement
+TOTAL_BAND       = 1.0    # max |mean_total1 - mean_total2| (runs) to call totals agreement
+TOTAL_SD_CEILING = 2.5    # totals leg only: either predictor's total_sd above this -> auto PASS
