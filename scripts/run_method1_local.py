@@ -134,18 +134,40 @@ def _neutral_starter(real: dict) -> dict:
     }
 
 
-def _neutral_offense(real: dict, rs_per_game) -> dict:
-    """One team's offense block: real runs_per_game (required), neutral elsewhere."""
-    return {
+def _neutral_offense(real: dict, rs_per_game, side_prefix: str, neutral_fields: list) -> dict:
+    """
+    One team's offense block: real runs_per_game (required), real wrc_plus/
+    team_woba/team_iso/team_k_pct/team_bb_pct/vs_hand if
+    fetch_team_offense_splits.py has joined them (2026-07-05, PA-weighted
+    aggregation across splits_home/away/vs_LHP/vs_RHP.txt), neutral per-field
+    fallback otherwise -- mirrors the park/bullpen/weather real-read pattern.
+    """
+    out = {
         "games":         real.get("games_played", 0) or 0,
         "runs_per_game": rs_per_game,                       # REQUIRED, real -- see caller
-        "wrc_plus":      LEAGUE_AVG_WRC,                     # not fetched -- neutral
-        "team_woba":     LEAGUE_AVG_WOBA,                    # not fetched -- neutral
-        "team_iso":      LEAGUE_AVG_ISO,                     # not fetched -- neutral
-        "team_k_pct":    LEAGUE_AVG_K_PCT,                   # not fetched -- neutral
-        "team_bb_pct":   LEAGUE_AVG_BB_PCT,                  # not fetched -- neutral
-        "vs_hand":       {"available": False},               # not fetched -- honest skip
     }
+    for key, default in (
+        ("wrc_plus",    LEAGUE_AVG_WRC),
+        ("team_woba",   LEAGUE_AVG_WOBA),
+        ("team_iso",    LEAGUE_AVG_ISO),
+        ("team_k_pct",  LEAGUE_AVG_K_PCT),
+        ("team_bb_pct", LEAGUE_AVG_BB_PCT),
+    ):
+        val = real.get(key)
+        if val is not None:
+            out[key] = val
+        else:
+            out[key] = default
+            neutral_fields.append(f"{side_prefix}.offense.{key}")
+
+    vs_hand = real.get("vs_hand")
+    if vs_hand and vs_hand.get("available"):
+        out["vs_hand"] = vs_hand
+    else:
+        out["vs_hand"] = {"available": False}
+        neutral_fields.append(f"{side_prefix}.offense.vs_hand")
+
+    return out
 
 
 def _bullpen_block(real: dict, side_prefix: str, neutral_fields: list) -> dict:
@@ -256,15 +278,19 @@ def build_fire_payload(game: dict, slate_date: str) -> dict:
             "weather.wind_speed_mph", "weather.wind_effect", "weather.available",
         ]
 
+    # Offense: real wrc_plus/team_woba/team_iso/team_k_pct/team_bb_pct/vs_hand
+    # if fetch_team_offense_splits.py has joined them; neutral per-field
+    # fallback otherwise. Computed before the neutral_fields list is finalized
+    # (so the print reflects the real count) and before the return dict (so
+    # _neutral_offense isn't called twice, which would double-count).
+    away_offense = _neutral_offense(away_team, away_rpg, "team_a", neutral_fields)
+    home_offense = _neutral_offense(home_team, home_rpg, "team_b", neutral_fields)
+
     # Still-neutral fields not yet joined by any fetch-and-join step (see
     # docs/OPEN_ITEMS.md item 1) -- logged so the count visibly drops as each
-    # slice lands. Offense/starter neutrality is set unconditionally by the
-    # _neutral_* helpers below, so listed here rather than detected.
+    # slice lands. Starter neutrality is set unconditionally by
+    # _neutral_starter() below, so listed here rather than detected.
     neutral_fields += [
-        "team_a.offense.wrc_plus", "team_a.offense.team_woba", "team_a.offense.team_iso",
-        "team_a.offense.team_k_pct", "team_a.offense.team_bb_pct", "team_a.offense.vs_hand",
-        "team_b.offense.wrc_plus", "team_b.offense.team_woba", "team_b.offense.team_iso",
-        "team_b.offense.team_k_pct", "team_b.offense.team_bb_pct", "team_b.offense.vs_hand",
         "team_a.starter.k_pct", "team_a.starter.bb_pct", "team_a.starter.gb_pct",
         "team_a.starter.hr9", "team_a.starter.days_rest",
         "team_b.starter.k_pct", "team_b.starter.bb_pct", "team_b.starter.gb_pct",
@@ -294,14 +320,14 @@ def build_fire_payload(game: dict, slate_date: str) -> dict:
             "label":   "away",
             "name":    (game.get("away") or {}).get("name", "DATA UNAVAILABLE"),
             "starter": _neutral_starter(ctx.get("pitcher_away", {}) or {}),
-            "offense": _neutral_offense(away_team, away_rpg),
+            "offense": away_offense,
             "bullpen": away_bullpen,
         },
         "team_b": {
             "label":   "home",
             "name":    (game.get("home") or {}).get("name", "DATA UNAVAILABLE"),
             "starter": _neutral_starter(ctx.get("pitcher_home", {}) or {}),
-            "offense": _neutral_offense(home_team, home_rpg),
+            "offense": home_offense,
             "bullpen": home_bullpen,
         },
     }

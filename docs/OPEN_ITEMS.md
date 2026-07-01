@@ -35,10 +35,30 @@ calls are cheap relative to a real-money model). Building field-by-field; status
     present, neutral fallback per-field otherwise (mirrors the park-factor
     pattern); `available` is only True once ALL FOUR real fields landed for
     that team.
-  - wrc_plus, team_woba, team_iso, team_k_pct, team_bb_pct, vs_hand — NOT YET
-    JOINED. Real source confirmed: PA-weighted aggregation across
-    splits_home/away/vs_LHP/vs_RHP.txt (player-grain, real wOBA/wRC+/K%/BB%),
-    same aggregation principle Method 2 docs already use for platoon splits.
+  - **wrc_plus, team_woba, team_iso, team_k_pct, team_bb_pct, vs_hand — REAL,
+    joined 2026-07-05.** New `scripts/fetch_team_offense_splits.py`
+    PA-weighted-aggregates splits_home.txt + splits_away.txt (team's full
+    profile) and splits_vs_LHP.txt / splits_vs_RHP.txt (vs_hand, keyed to the
+    OPPOSING starter's confirmed hand for that game) via the existing
+    `parse_splits()` in fetch_method2_bundle.py (reused, not rewritten;
+    already applies the MIN_PA=25 floor + sane-range validation). Joins into
+    `context.team_away/home` — the block fetch_teamstats.py already owns —
+    rather than a new context key, since it's the same team-offense data
+    domain. Multi-team-traded players ("2 Tms"/"3 Tms" rows) are excluded
+    automatically (never match a real team abbreviation). Leakage: these
+    split files carry NO per-record date field (verified — header has no
+    date/timestamp column), so file mtime is used as the as-of proxy, run
+    through the SAME shared `config.assert_no_leakage()` (a single-record
+    `{"date": mtime}`) — hard-fails if mtime > stats_through_date. This
+    guarantees the file wasn't modified same-day-or-later relative to the
+    slate; it does NOT independently prove the underlying stats themselves
+    stop before that date (no per-record date exists inside the file to
+    check) — flagged, not assumed. Verified live 2026-07-05 (real SD@CHC
+    roster data): away wRC+=89.9, home wRC+=110.3, vs_hand correctly keyed to
+    each side's actual opponent-pitcher hand; leakage assert proven to raise
+    on an injected pre-file-mtime cutoff and pass cleanly otherwise;
+    neutral-field count dropped 35→23 (12 fields: 6×2 teams) in a real join;
+    flowed into a real kimi Method 1 pick.
   - starter k_pct, bb_pct, gb_pct, hr9, days_rest, gs — NOT YET JOINED. gb_pct
     is real and direct (pitchers_season_ld_gb_fb.txt). k_pct/bb_pct/hr9 decision
     (2026-07-03): real MLB Stats API season-stats call for true TBF-based
