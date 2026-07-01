@@ -32,3 +32,6 @@ results/**/*.csv
 # OS
 .DS_Store
 Thumbs.db
+
+# Local scaffolding (not part of the repo's build)
+.openclaw/
