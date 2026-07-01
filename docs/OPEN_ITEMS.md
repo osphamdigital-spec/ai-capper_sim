@@ -2,25 +2,53 @@
 
 ## LIVE-FIRE WIRING (two-predictor pivot, current as of 2026-07-02) — start here
 
-### 1. M1 DATA GAP — BLOCKING for real-money firing
+### 1. M1 DATA GAP — BLOCKING for real-money firing (fetch-and-join IN PROGRESS)
 Today's fetch pipeline does not produce, or produces under a different name/shape,
 several fields docs/INPUT_CONTRACT.md defines. `scripts/run_method1_local.py`'s
 `build_fire_payload()` neutral-defaults every one of these rather than fabricate a
-number (owner-approved 2026-07-02), which means **live Method 1 runs on a materially
-thin dataset until a real fetch-and-join step is built**:
-  - bullpen_ip_last_3d / bullpen_ip_last_7d, pen_era, pen_fip — NOT FETCHED
-    (fetch_bullpen.py produces a closer/taxed-reliever structure, not IP counts)
-  - park_factor_runs / park_factor_hr — NOT JOINED
-    (fetch_method2_bundle.py parses the static park-factor files, but only into
-    Method 2's bundle, never into games.json/context for Method 1 to read)
-  - wrc_plus, team_woba, team_iso, team_k_pct, team_bb_pct, vs_hand — NOT FETCHED
-  - starter k_pct, bb_pct, gb_pct, hr9, days_rest, gs — NOT FETCHED
-  - weather re-encoding: fetch_weather.py has wind_mph/wind_dir; INPUT_CONTRACT
-    needs wind_speed_mph/wind_effect (out_to_lf / in_from / calm etc.) — different
-    encoding, not a rename — NOT FETCHED
+number, which means **live Method 1 runs on a materially thin dataset until each
+field below is joined for real**. A source map + sequencing plan was approved
+2026-07-03 (real data over approximation for every open sub-decision — extra API
+calls are cheap relative to a real-money model). Building field-by-field; status:
+
+  - **park_factor_runs / park_factor_hr — REAL, joined 2026-07-03.**
+    `scripts/fetch_park_factors.py` (new) joins `data/mlb/park_factors_all.txt`
+    (parsed by the existing `parse_park_factors()` in fetch_method2_bundle.py,
+    reused not rewritten) into `context.park`, home-team keyed via an explicit
+    verified name->nickname map (not a naming heuristic). Static/multi-year
+    source, exempt from the leakage check by construction (see item below).
+  - bullpen_ip_last_3d / bullpen_ip_last_7d, pen_era, pen_fip — NOT YET JOINED.
+    Decision (2026-07-03): bullpen_ip_last_3d uses the EXACT 3-day figure from
+    fetch_bullpen.py's existing boxscore-IP path (real innings per appearance,
+    already fetched, currently discarded after computing pitch-count taxed
+    flags) -- the static Bullpen.txt rolling-window column is a labelled
+    interim only if the exact path isn't ready in time. pen_fip's HR component
+    uses a real MLB Stats API HR-allowed field, not an ERA fallback.
+  - wrc_plus, team_woba, team_iso, team_k_pct, team_bb_pct, vs_hand — NOT YET
+    JOINED. Real source confirmed: PA-weighted aggregation across
+    splits_home/away/vs_LHP/vs_RHP.txt (player-grain, real wOBA/wRC+/K%/BB%),
+    same aggregation principle Method 2 docs already use for platoon splits.
+  - starter k_pct, bb_pct, gb_pct, hr9, days_rest, gs — NOT YET JOINED. gb_pct
+    is real and direct (pitchers_season_ld_gb_fb.txt). k_pct/bb_pct/hr9 decision
+    (2026-07-03): real MLB Stats API season-stats call for true TBF-based
+    percentages and real HR-allowed/IP, not the K/9-BB/9 static-file approximation.
+    days_rest/gs are pure schedule arithmetic, no new source needed.
+  - weather re-encoding: fetch_weather.py has wind_mph/wind_dir AND already
+    computes wind_cf_angle_deg (wind direction vs venue's CF bearing, via its
+    existing CF_BEARINGS table) — the raw geometry for wind_effect
+    (out_to_lf/in_from/cross/calm) already exists, just not collapsed into
+    that label yet. Real transform, not a new fetch. NOT YET JOINED.
   - runs_per_game (<- rs_per_game) and starter era/fip/hand/ip ARE real, fetched,
-    and used as-is (direct renames only, no substitution)
-**Not production-ready for real money until this fetch-and-join step exists.**
+    and used as-is (direct renames only, no substitution).
+  - stats_through_date bug FIXED 2026-07-03: was hardcoded to slate_date itself;
+    now correctly slate_date - 1 per the INPUT_CONTRACT leakage rule.
+  - Shared leakage helper BUILT 2026-07-03: `config.assert_no_leakage(records,
+    stats_through_date, date_key)` — hard-fails if any dated record exceeds the
+    cutoff. Every future join (bullpen, team-stat aggregation) must use this,
+    not a duplicated per-script check. Static multi-year tables (park factors)
+    are exempt by construction, not by a per-record date check.
+
+**Not production-ready for real money until every field above reads REAL.**
 
 ### 2. M2 input adapter (gemini flat-key + SIERA<-fip)
 gemini's Method 2 doc declares flat, differently-named input keys (`away_lineup_wrc`,
