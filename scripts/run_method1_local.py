@@ -39,6 +39,7 @@ import importlib.util
 import re
 import sys
 import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -185,18 +186,58 @@ def build_fire_payload(game: dict, slate_date: str) -> dict:
 
     wx = ctx.get("weather", {}) or {}
 
+    # Leakage rule (docs/INPUT_CONTRACT.md): stats_through_date = slate_date - 1.
+    # Was hardcoded to slate_date itself -- fixed 2026-07-03 (OPEN_ITEMS item 1 prereq).
+    slate_dt = datetime.strptime(slate_date, "%Y-%m-%d")
+    stats_through_date = (slate_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+
+    # Park factors: real if fetch_park_factors.py has joined context.park for
+    # this game (home-team keyed, see that script); neutral (1.00) fallback if
+    # the join hasn't run yet for this slate -- never a crash either way.
+    park_ctx = ctx.get("park", {}) or {}
+    neutral_fields = []
+    if "park_factor_runs" in park_ctx:
+        park_factor_runs = park_ctx["park_factor_runs"]
+    else:
+        park_factor_runs = 1.0
+        neutral_fields.append("park.park_factor_runs")
+    if "park_factor_hr" in park_ctx:
+        park_factor_hr = park_ctx["park_factor_hr"]
+    else:
+        park_factor_hr = 1.0
+        neutral_fields.append("park.park_factor_hr")
+
+    # Still-neutral fields not yet joined by any fetch-and-join step (see
+    # docs/OPEN_ITEMS.md item 1) -- logged so the count visibly drops as each
+    # slice lands. Bullpen/weather/offense neutrality is set unconditionally
+    # by the _neutral_* helpers below, so listed here rather than detected.
+    neutral_fields += [
+        "weather.wind_speed_mph", "weather.wind_effect", "weather.available",
+        "team_a.offense.wrc_plus", "team_a.offense.team_woba", "team_a.offense.team_iso",
+        "team_a.offense.team_k_pct", "team_a.offense.team_bb_pct", "team_a.offense.vs_hand",
+        "team_b.offense.wrc_plus", "team_b.offense.team_woba", "team_b.offense.team_iso",
+        "team_b.offense.team_k_pct", "team_b.offense.team_bb_pct", "team_b.offense.vs_hand",
+        "team_a.starter.k_pct", "team_a.starter.bb_pct", "team_a.starter.gb_pct",
+        "team_a.starter.hr9", "team_a.starter.days_rest",
+        "team_b.starter.k_pct", "team_b.starter.bb_pct", "team_b.starter.gb_pct",
+        "team_b.starter.hr9", "team_b.starter.days_rest",
+        "team_a.bullpen.bullpen_ip_last_3d", "team_a.bullpen.bullpen_ip_last_7d",
+        "team_a.bullpen.pen_era", "team_a.bullpen.pen_fip",
+        "team_b.bullpen.bullpen_ip_last_3d", "team_b.bullpen.bullpen_ip_last_7d",
+        "team_b.bullpen.pen_era", "team_b.bullpen.pen_fip",
+    ]
+    print(f"[M1 WARN] {game.get('game_id')} -- {len(neutral_fields)} fields "
+          f"neutral-defaulted (not yet fetched/joined): {neutral_fields}")
+
     return {
         "game_id":            game.get("game_id"),
         "slate_date":         slate_date,
-        "stats_through_date": slate_date,   # TODO: derive slate_date - 1 day once a
-                                             # real leakage-safe loader is built (out
-                                             # of scope for live-fire wiring; see
-                                             # docs/INPUT_CONTRACT.md leakage rule).
+        "stats_through_date": stats_through_date,
         "doubleheader": 0,                  # neutral -- real detection not built yet
         "park": {
             "stadium":          wx.get("venue", "DATA UNAVAILABLE"),
-            "park_factor_runs": 1.0,        # neutral (1.00 = neutral per INPUT_CONTRACT)
-            "park_factor_hr":   1.0,        # neutral -- not joined from fetch_method2_bundle yet
+            "park_factor_runs": park_factor_runs,
+            "park_factor_hr":   park_factor_hr,
             "roof":             wx.get("roof", "open"),
         },
         "weather": {

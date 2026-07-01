@@ -89,6 +89,37 @@ TOTAL_BAND       = 1.0    # max |mean_total1 - mean_total2| (runs) to call total
 TOTAL_SD_CEILING = 2.5    # totals leg only: either predictor's total_sd above this -> auto PASS
 
 # ---------------------------------------------------------------------------
+# Leakage safety (docs/INPUT_CONTRACT.md's mandatory hard-fail rule)
+#
+# Every M1 fetch-and-join step that pulls DATED, per-game records (bullpen
+# appearances, team-stat game logs, etc.) must call this before joining into
+# context.* -- one shared helper, not duplicated per fetch script. Static,
+# multi-year reference tables with no per-game date field (e.g. park factors)
+# are exempt by construction (see docs/INPUT_CONTRACT.md's park-factor note:
+# "prior season or a fixed multi-year table... never current-season-inclusive"
+# -- that rule is enforced by WHICH file is fetched, not a per-record date
+# check) and should not call this with a fabricated date field.
+# ---------------------------------------------------------------------------
+
+def assert_no_leakage(records: list, stats_through_date: str, date_key: str = "date") -> None:
+    """
+    Hard-fail (raise ValueError) if any record's date_key value is strictly
+    after stats_through_date. Records missing date_key are skipped (nothing
+    to check), never treated as a violation.
+
+    stats_through_date / record dates must both be "YYYY-MM-DD" strings --
+    that format sorts lexicographically the same as chronologically, so plain
+    string comparison is correct and needs no date parsing.
+    """
+    for r in records:
+        d = r.get(date_key)
+        if d and d > stats_through_date:
+            raise ValueError(
+                f"leakage: record dated {d!r} exceeds stats_through_date "
+                f"{stats_through_date!r} (key={date_key!r})"
+            )
+
+# ---------------------------------------------------------------------------
 # LLM API / model dispatch settings  (source of truth: docs/api_model_settings.json)
 # ---------------------------------------------------------------------------
 # The per-model endpoint, model_id, api-key env var and token budget live in
