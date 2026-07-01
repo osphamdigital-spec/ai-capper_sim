@@ -148,15 +148,38 @@ def _neutral_offense(real: dict, rs_per_game) -> dict:
     }
 
 
-def _neutral_bullpen() -> dict:
-    """No real bullpen-IP fetch exists yet -- honest skip, doc-declared neutral values."""
-    return {
-        "pen_era":             LEAGUE_AVG_ERA,
-        "pen_fip":             LEAGUE_AVG_FIP,
-        "bullpen_ip_last_3d":  0.0,
-        "bullpen_ip_last_7d":  0.0,
-        "available":           False,                        # honest -- skip fatigue adjustment
-    }
+def _bullpen_block(real: dict, side_prefix: str, neutral_fields: list) -> dict:
+    """
+    Real bullpen_ip_last_3d/7d, pen_era, pen_fip if fetch_bullpen.py has joined
+    them into context.bullpen_away/home for this game (see that script,
+    2026-07-03); neutral/doc-declared-default fallback per-field otherwise --
+    never a crash either way. Mirrors the park_factor_runs/hr real-read
+    pattern in build_fire_payload() above.
+
+    `available` stays tied to whether the REAL fields landed (not just
+    whether the key exists) -- a doc checking `.get("available")` must see
+    False whenever any real number is still missing, so it doesn't average a
+    real IP figure against a neutral ERA under a misleading "available: True".
+    """
+    fields = {}
+    all_real = True
+
+    for key, default in (
+        ("bullpen_ip_last_3d", 0.0),
+        ("bullpen_ip_last_7d", 0.0),
+        ("pen_era", LEAGUE_AVG_ERA),
+        ("pen_fip", LEAGUE_AVG_FIP),
+    ):
+        val = real.get(key)
+        if val is not None:
+            fields[key] = val
+        else:
+            fields[key] = default
+            all_real = False
+            neutral_fields.append(f"{side_prefix}.bullpen.{key}")
+
+    fields["available"] = all_real
+    return fields
 
 
 def build_fire_payload(game: dict, slate_date: str) -> dict:
@@ -207,9 +230,17 @@ def build_fire_payload(game: dict, slate_date: str) -> dict:
         park_factor_hr = 1.0
         neutral_fields.append("park.park_factor_hr")
 
+    # Bullpen: real bullpen_ip_last_3d/7d, pen_era, pen_fip if fetch_bullpen.py
+    # has joined them into context.bullpen_away/home; neutral fallback
+    # per-field otherwise. Computed before the neutral_fields list below is
+    # finalized (so the print reflects the real count), and before the return
+    # dict (so _bullpen_block isn't called twice, which would double-count).
+    away_bullpen = _bullpen_block(ctx.get("bullpen_away", {}) or {}, "team_a", neutral_fields)
+    home_bullpen = _bullpen_block(ctx.get("bullpen_home", {}) or {}, "team_b", neutral_fields)
+
     # Still-neutral fields not yet joined by any fetch-and-join step (see
     # docs/OPEN_ITEMS.md item 1) -- logged so the count visibly drops as each
-    # slice lands. Bullpen/weather/offense neutrality is set unconditionally
+    # slice lands. Weather/offense/starter neutrality is set unconditionally
     # by the _neutral_* helpers below, so listed here rather than detected.
     neutral_fields += [
         "weather.wind_speed_mph", "weather.wind_effect", "weather.available",
@@ -221,10 +252,6 @@ def build_fire_payload(game: dict, slate_date: str) -> dict:
         "team_a.starter.hr9", "team_a.starter.days_rest",
         "team_b.starter.k_pct", "team_b.starter.bb_pct", "team_b.starter.gb_pct",
         "team_b.starter.hr9", "team_b.starter.days_rest",
-        "team_a.bullpen.bullpen_ip_last_3d", "team_a.bullpen.bullpen_ip_last_7d",
-        "team_a.bullpen.pen_era", "team_a.bullpen.pen_fip",
-        "team_b.bullpen.bullpen_ip_last_3d", "team_b.bullpen.bullpen_ip_last_7d",
-        "team_b.bullpen.pen_era", "team_b.bullpen.pen_fip",
     ]
     print(f"[M1 WARN] {game.get('game_id')} -- {len(neutral_fields)} fields "
           f"neutral-defaulted (not yet fetched/joined): {neutral_fields}")
@@ -251,14 +278,14 @@ def build_fire_payload(game: dict, slate_date: str) -> dict:
             "name":    (game.get("away") or {}).get("name", "DATA UNAVAILABLE"),
             "starter": _neutral_starter(ctx.get("pitcher_away", {}) or {}),
             "offense": _neutral_offense(away_team, away_rpg),
-            "bullpen": _neutral_bullpen(),
+            "bullpen": away_bullpen,
         },
         "team_b": {
             "label":   "home",
             "name":    (game.get("home") or {}).get("name", "DATA UNAVAILABLE"),
             "starter": _neutral_starter(ctx.get("pitcher_home", {}) or {}),
             "offense": _neutral_offense(home_team, home_rpg),
-            "bullpen": _neutral_bullpen(),
+            "bullpen": home_bullpen,
         },
     }
 

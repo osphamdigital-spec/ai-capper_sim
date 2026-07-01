@@ -17,13 +17,24 @@ calls are cheap relative to a real-money model). Building field-by-field; status
     reused not rewritten) into `context.park`, home-team keyed via an explicit
     verified name->nickname map (not a naming heuristic). Static/multi-year
     source, exempt from the leakage check by construction (see item below).
-  - bullpen_ip_last_3d / bullpen_ip_last_7d, pen_era, pen_fip — NOT YET JOINED.
-    Decision (2026-07-03): bullpen_ip_last_3d uses the EXACT 3-day figure from
-    fetch_bullpen.py's existing boxscore-IP path (real innings per appearance,
-    already fetched, currently discarded after computing pitch-count taxed
-    flags) -- the static Bullpen.txt rolling-window column is a labelled
-    interim only if the exact path isn't ready in time. pen_fip's HR component
-    uses a real MLB Stats API HR-allowed field, not an ERA fallback.
+  - **bullpen_ip_last_3d / bullpen_ip_last_7d / pen_era / pen_fip — REAL,
+    joined 2026-07-03.** `fetch_bullpen.py` widened its boxscore lookback
+    from 4 to 7 days (IP_LOOKBACK_DAYS) and now tracks real per-appearance
+    innings (previously only pitch counts, for the taxed-flag logic), summed
+    into exact 3-day/7-day team IP totals. `pen_era`/`pen_fip` come from a NEW
+    real per-team call (`get_team_bullpen_season_stats()`,
+    `stats=statSplits&group=pitching&sitCodes=rp` -- verified live, real
+    season ERA/IP/HR/BB/IBB/K for the reliever-only split), FIP computed via
+    the standard formula with the real HR/BB/IBB/K/IP inputs (FIP_CONSTANT is
+    the one approximation, flagged in code -- a standard constant, not derived
+    from this season's full league totals). The dated boxscore appearance
+    records are checked with `config.assert_no_leakage()` before aggregation
+    (belt-and-suspenders -- the query window already only spans days before
+    the slate, but the shared check is exercised here regardless).
+    `build_fire_payload()` reads real values from context.bullpen_away/home if
+    present, neutral fallback per-field otherwise (mirrors the park-factor
+    pattern); `available` is only True once ALL FOUR real fields landed for
+    that team.
   - wrc_plus, team_woba, team_iso, team_k_pct, team_bb_pct, vs_hand — NOT YET
     JOINED. Real source confirmed: PA-weighted aggregation across
     splits_home/away/vs_LHP/vs_RHP.txt (player-grain, real wOBA/wRC+/K%/BB%),
