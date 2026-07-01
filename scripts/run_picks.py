@@ -52,6 +52,10 @@ ENV_FILE     = PROJECT_ROOT / ".env"
 
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+# Per-model API/model dispatch config (endpoint, model_id, api-key env, tokens)
+# is read from docs/api_model_settings.json via this loader -- not hardcoded here.
+from config import get_model_dispatch  # noqa: E402
+
 try:
     from dotenv import load_dotenv
     load_dotenv(ENV_FILE)
@@ -280,26 +284,31 @@ def _call_anthropic_su(model_id, system, user, max_tokens):
     return msg.content[0].text
 
 
-def _call_kimi_su(system, user):
-    """Kimi (Moonshot) streaming call with system + user. Thinking disabled."""
+def _call_kimi_su(system, user, model_id, base_url, api_key_env, max_tokens,
+                  extra_body=None):
+    """Kimi (Moonshot) streaming call with system + user.
+    Endpoint / model_id / token budget / thinking extra_body come from
+    api_model_settings.json."""
     import os
     from openai import OpenAI
-    key = os.getenv("MOONSHOT_API_KEY")
+    key = os.getenv(api_key_env)
     if not key:
-        raise ValueError("Missing env var MOONSHOT_API_KEY")
-    model_id = _env("KIMI_MODEL", "kimi-k2.6")
-    client = OpenAI(api_key=key, base_url="https://api.moonshot.ai/v1")
-    chunks = []
-    stream = client.chat.completions.create(
+        raise ValueError(f"Missing env var {api_key_env}")
+    client = OpenAI(api_key=key, base_url=base_url)
+    create_kwargs = dict(
         model=model_id,
         messages=[
             {"role": "system", "content": system},
             {"role": "user",   "content": user},
         ],
-        max_tokens=64000,
+        max_tokens=max_tokens,
         stream=True,
         stream_options={"include_usage": True},
     )
+    if extra_body:
+        create_kwargs["extra_body"] = extra_body
+    chunks = []
+    stream = client.chat.completions.create(**create_kwargs)
     for chunk in stream:
         if chunk.choices:
             delta = chunk.choices[0].delta
@@ -314,62 +323,73 @@ def _call_kimi_su(system, user):
 def dispatch_model(model: str, system: str, user: str) -> str:
     """
     Route to the correct API by model name. Returns the raw response text.
-    Model ids and endpoints mirror author_methods.py exactly.
-    """
-    if model == "kimi":
-        return _call_kimi_su(system, user)
 
-    if model == "chatgpt":
-        return _call_openai_compat_su(
-            base_url=None, api_key_env="OPENAI_API_KEY",
-            model_id=_env("CHATGPT_MODEL", "gpt-4o"),
-            system=system, user=user,
-            max_tokens=16000, use_completion_tokens=True,
+    Endpoint / model_id / api-key env / token budget are read from
+    docs/api_model_settings.json via config.get_model_dispatch() -- no values
+    are hardcoded here. Call-shape quirks (Kimi streaming, qwen thinking
+    extra_body, Anthropic SDK, chatgpt completion-token param) stay in code.
+    """
+    cfg = get_model_dispatch(model, mode="picks")
+
+    # glm: in the active roster, so the watcher DOES fire glm prompts -- but the
+    # API is not configured yet (no entry in api_model_settings.json). Fail with a
+    # legible message so the _processed.json "failed" entry explains itself.
+    if model == "glm" or cfg is None:
+        if model == "glm":
+            raise ValueError("GLM API not yet configured -- see OPEN_ITEMS.md "
+                             "(no entry in docs/api_model_settings.json)")
+        raise ValueError(f"No API dispatch configured for model '{model}'")
+
+    if model == "kimi":
+        return _call_kimi_su(
+            system, user,
+            model_id=cfg["model_id"], base_url=cfg["base_url"],
+            api_key_env=cfg["api_key_env"], max_tokens=cfg["max_tokens"],
+            extra_body=cfg["extra_body"],
         )
 
     if model == "opus":
-        return _call_anthropic_su("claude-opus-4-8", system, user, max_tokens=16000)
+        return _call_anthropic_su(
+            cfg["model_id"], system, user, max_tokens=cfg["max_tokens"]
+        )
+
+    if model == "chatgpt":
+        return _call_openai_compat_su(
+            base_url=cfg["base_url"], api_key_env=cfg["api_key_env"],
+            model_id=cfg["model_id"], system=system, user=user,
+            max_tokens=cfg["max_tokens"], use_completion_tokens=True,
+        )
 
     if model == "gemini":
         return _call_openai_compat_su(
-            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-            api_key_env="GEMINI_API_KEY",
-            model_id=_env("GEMINI_MODEL", "gemini-3.5-flash"),
-            system=system, user=user, max_tokens=16000,
+            base_url=cfg["base_url"], api_key_env=cfg["api_key_env"],
+            model_id=cfg["model_id"], system=system, user=user,
+            max_tokens=cfg["max_tokens"],
         )
 
     if model == "deepseek":
         return _call_openai_compat_su(
-            base_url="https://api.deepseek.com", api_key_env="DEEPSEEK_API_KEY",
-            model_id=_env("DEEPSEEK_MODEL", "deepseek-v4-pro"),
-            system=system, user=user, max_tokens=32000,
+            base_url=cfg["base_url"], api_key_env=cfg["api_key_env"],
+            model_id=cfg["model_id"], system=system, user=user,
+            max_tokens=cfg["max_tokens"], extra_body=cfg["extra_body"],
         )
 
     if model == "qwen":
         return _call_openai_compat_su(
-            base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-            api_key_env="DASHSCOPE_API_KEY",
-            model_id=_env("QWEN_MODEL", "qwen3.7-max"),
-            system=system, user=user, max_tokens=16000,
-            extra_body={"enable_thinking": True},
+            base_url=cfg["base_url"], api_key_env=cfg["api_key_env"],
+            model_id=cfg["model_id"], system=system, user=user,
+            max_tokens=cfg["max_tokens"], extra_body=cfg["extra_body"],
         )
 
-    # grok: DORMANT -- deprecated and removed from the roster, so the watcher never
-    # fires grok prompts. Branch kept (not deleted) per the recovery decision; it only
-    # runs if a grok prompt is somehow passed in explicitly.
+    # grok: DORMANT -- deprecated and removed from the roster, so the watcher
+    # never fires grok prompts. Branch kept (not deleted) per the recovery
+    # decision; it only runs if a grok prompt is passed in explicitly.
     if model == "grok":
         return _call_openai_compat_su(
-            base_url="https://api.x.ai/v1", api_key_env="XAI_API_KEY",
-            model_id=_env("GROK_MODEL", "grok-4.3"),
-            system=system, user=user, max_tokens=16000,
+            base_url=cfg["base_url"], api_key_env=cfg["api_key_env"],
+            model_id=cfg["model_id"], system=system, user=user,
+            max_tokens=cfg["max_tokens"],
         )
-
-    # glm: in the active roster, so the watcher DOES fire glm prompts -- but the API
-    # is not configured yet (see OPEN_ITEMS.md). Fail with a legible message so the
-    # _processed.json "failed" entry explains itself instead of a generic error.
-    if model == "glm":
-        raise ValueError("GLM API not yet configured -- see OPEN_ITEMS.md "
-                         "(GLM_API_KEY, base_url, model_id, max_tokens unconfirmed)")
 
     raise ValueError(f"No API dispatch configured for model '{model}'")
 

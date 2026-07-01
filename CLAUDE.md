@@ -4,7 +4,9 @@
 
 ## WHAT THIS IS
 
-A subscription product (not a fairness experiment). Eight models each run a self-authored multi-scenario simulation engine for MLB moneyline + totals. Goal: at least one model profitable on real-money ROI.
+A subscription product (not a fairness experiment). A seven-model roster runs self-authored multi-scenario simulation engines for MLB moneyline + totals. Goal: at least one profitable path on real-money ROI.
+
+**Full operational flow: see `docs/pipeline.md`.**
 
 ## ARCHITECTURE
 
@@ -14,6 +16,14 @@ A subscription product (not a fairness experiment). Eight models each run a self
 - Each model outputs weighted scenario JSON + dispersion_verdict
 - Code computes math + applies model's own gate
 - Log → closing line post-pitch for CLV
+
+**Two-predictor pivot (current):** Method 1 is the frozen local Python baseline
+(`scripts/run_method1_local.py`, no API, team-level inputs, backtestable). Method 2 is the
+live prediction engine (`docs/methods/method2/method2_predictor_{model}_v1.md`, fires per
+game×model on lineup confirm, rich inputs). A layer-3 consensus AND-gate
+(`scripts/consensus.py`) bets only where the two independent predictors agree — separate
+ML/totals legs, `final_unit = min(unit1, unit2)`, any leg disagreement → PASS. Independence
+is the value; the consensus SYSTEM is not backtestable (Method 2 has no historical feed).
 
 ## TWO-LAYER SPLIT
 
@@ -79,10 +89,19 @@ File: `docs/methods/method_{model}_sim_v1.md`
 
 kimi, chatgpt, opus, gemini, deepseek, qwen, glm
 
-- grok removed: dropped from model_roster.md, scripts/config.py, run_postmortem_all.py. method_grok_sim_v1.md and dormant dispatch entries left on disk.
-- glm (GLM 5.2) replaces deprecated sonnet
+- grok removed: dropped from model_roster.md and scripts/config.py. method_grok_sim_v1.md and dormant dispatch entries left on disk.
+- glm (GLM 5.2) replaces deprecated sonnet; HELD pending API wiring (no entry in api_model_settings.json).
 - All API, web search OFF
 - No historical records carried from v2 — fresh $10,000 bankroll per model
+
+## MODEL / API CONFIG
+
+Per-model LLM dispatch settings (base_url, default_model_id, api_key_env, token budget) live
+in `docs/api_model_settings.json` — the single source of truth. `run_picks.dispatch_model()`
+reads them via `config.get_model_dispatch(model, mode)`; nothing is hardcoded. Env overrides
+(e.g. `CHATGPT_MODEL`) still win over the JSON default. Call-shape quirks (streaming, thinking
+extra_body, Anthropic SDK, completion-token param) stay in dispatch code. API keys come only
+from env / `.env`, never the JSON.
 
 ## TIMEZONE
 
@@ -101,6 +120,18 @@ Mark. Show before you run; one step at a time; comment code for learning; sport/
 5. ✓ JSON scenario parser — run_picks.py; 3-tier contract validation (HARD FAIL/NORMALIZE/WARN); money-safe weight band 0.99–1.01
 6. ✓ grade/CLV — grade_picks.py + fetch_closing_odds.py; gate_used tally; best_bet hoisted above non-final continue; sport param threaded
 7. ✓ post-mortem + raw per-bucket calibration — build_calibration.py; no API, no verdicts, numbers only; 19/19 verified
+
+### PIVOT STEPS (post-build, complete)
+
+8. ✓ Method 2 re-authoring — 6 live-roster predictor docs (kimi, chatgpt, opus, gemini, deepseek, qwen) reviewed by execute/inspect and locked; glm HELD
+9. ✓ Method 1 local runner — `run_method1_local.py`; loads each doc's Section 8 fn, pipes through existing Layer B; `apply_method2` bypassed (independence); 21/21 fixtures clean
+10. ✓ Layer-3 consensus — `scripts/consensus.py`; separate ML/totals legs, min-unit, total_sd ceiling; bands in config.py
+
+### CLEANUP (2026-07-01)
+
+- Removed openclaw scaffolding (`.openclaw/`, AGENTS/HEARTBEAT/IDENTITY/SOUL/TOOLS/USER.md).
+- Removed broken v2 orchestrators `run_daily_2.py` and `run_postmortem_all.py` (referenced a `query_model.py` that no longer exists; superseded by the JIT `run_lineup_watcher.py` → `run_picks.py` flow).
+- Refactored `run_picks.py` model dispatch to read `docs/api_model_settings.json` (see MODEL / API CONFIG).
 
 ## METHOD-DOC REVIEW OUTPUT FORMAT
 

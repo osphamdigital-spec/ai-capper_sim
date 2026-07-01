@@ -87,3 +87,61 @@ HTTP_TIMEOUT_S   = 20      # seconds before a single request is aborted
 ML_BAND          = 0.04   # max |model_p1 - model_p2| (0-1 scale) to call ML agreement
 TOTAL_BAND       = 1.0    # max |mean_total1 - mean_total2| (runs) to call totals agreement
 TOTAL_SD_CEILING = 2.5    # totals leg only: either predictor's total_sd above this -> auto PASS
+
+# ---------------------------------------------------------------------------
+# LLM API / model dispatch settings  (source of truth: docs/api_model_settings.json)
+# ---------------------------------------------------------------------------
+# The per-model endpoint, model_id, api-key env var and token budget live in
+# docs/api_model_settings.json so they can be updated without editing dispatch
+# code. run_picks.dispatch_model() reads them via get_model_dispatch() below.
+# NOTE: call-shape quirks (streaming, thinking extra_body, Anthropic SDK,
+# completion-token param) still live in the dispatch code per model -- this
+# loader only supplies the values that were previously hardcoded.
+
+import json as _json
+
+API_MODEL_SETTINGS_FILE = PROJECT_ROOT / "docs" / "api_model_settings.json"
+
+
+def load_api_model_settings() -> dict:
+    """Load and return the full api_model_settings.json document."""
+    return _json.loads(API_MODEL_SETTINGS_FILE.read_text(encoding="utf-8"))
+
+
+def get_model_dispatch(model: str, mode: str = "picks") -> dict | None:
+    """
+    Resolve the dispatch config for one model + mode ("picks" | "postmortem")
+    from docs/api_model_settings.json.
+
+    Returns {model_id, base_url, api_key_env, max_tokens, sdk} or None if the
+    model has no entry (e.g. glm -- API not yet configured).
+
+    A per-model environment override (env_model_override, e.g. CHATGPT_MODEL)
+    still wins over the JSON default_model_id, preserving prior behavior.
+    """
+    settings = load_api_model_settings()
+    m = settings.get("models", {}).get(model)
+    if not m:
+        return None
+
+    mode_cfg = m.get(mode, {})
+    fallback = settings.get("shared_defaults", {}).get(
+        "default_max_output_tokens_fallback", 8000
+    )
+    # token budget key differs across providers: max_tokens vs max_output_tokens
+    max_tokens = mode_cfg.get("max_tokens") or mode_cfg.get("max_output_tokens") or fallback
+
+    override_env = m.get("env_model_override", "")
+    model_id = (os.environ.get(override_env) if override_env else None) or m.get("default_model_id")
+
+    return {
+        "model_id": model_id,
+        "base_url": m.get("base_url"),
+        "api_key_env": m.get("api_key_env"),
+        "max_tokens": max_tokens,
+        "sdk": m.get("sdk", ""),
+        # Provider-specific request body (e.g. deepseek/kimi thinking mode,
+        # qwen enable_thinking). Sourced from the JSON so thinking config is
+        # data, not code. None for models that declare no extra_body.
+        "extra_body": mode_cfg.get("extra_body"),
+    }
