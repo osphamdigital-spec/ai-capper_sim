@@ -110,15 +110,22 @@ is requested. Do not fire glm until this is resolved.
 Paid service, not yet sourced. Never fabricate or reconstruct lines. Defer until a desk
 shows win-prediction accuracy > ~54%.
 
-## Multi-book feed
-Best-available-line source/API at fire — not yet confirmed.
+## Multi-book feed (RESOLVED 2026-07-04)
+Best-available-line source at fire is The Odds API (oddsapi) — carries latest odds
+across multiple books. Owner-confirmed; this is the source, not a placeholder.
 
 ## api_model_settings.json
 Still has a grok entry (left as-is). Decide: trim to active 7-model roster, or keep as
 historical superset.
 
-## Bankroll unit value
-$10k flat per model. Unit = 1% ($100)? — not yet confirmed.
+## Bankroll unit value (RESOLVED 2026-07-04)
+$10,000 flat per model; 1 unit = 1% = $100 (1u=$100, 3u=$300). Owner-confirmed.
+temp/build_bankroll.py (V2 repo, reference only) already uses this exact convention
+--- `unit_base_usd` (default $100 per its own docstring: "1 unit = unit_base_usd,
+default $100"), config-driven not hardcoded, with a standard to-win American-odds
+dollar conversion (_bet_dollars()). Checked 2026-07-04: its unit math matches
+1%/$100 with no discrepancy. Still reference only -- not wired into this repo's
+build; do not copy blindly if/when a bankroll builder is actually implemented here.
 
 ## Method 2 — directional read (v3, DEFERRED — do not build yet)
 Re-fire all six gates with a uniform lineup_favors field in {TEAM_A, TEAM_B, NONE},
