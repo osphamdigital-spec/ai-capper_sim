@@ -27,12 +27,14 @@ Writes:
 
 import argparse
 import json
+import re
 import sys
 import time
 import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -46,7 +48,16 @@ SCRIPTS_DIR  = Path(__file__).parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 from tz_util      import ET          # US Eastern timezone object (from v2 tz_util.py)
-from build_prompt import build_prompt, load_model_roster  # step-3 module
+from build_prompt import build_prompt, load_model_roster  # step-3 module (Method 2 prompts)
+
+# Method 1 (frozen local baseline) -- reused unchanged, never rebuilt here.
+from run_method1_local import build_fire_payload, load_method1_fn
+from run_picks import (
+    validate_contract, layer_b_math, build_pick, read_best_odds,
+    dispatch_model, extract_scenario_json,
+)
+from author_method2 import FENCE_RE   # reused, not rebuilt -- same fence regex as authoring
+from consensus import build_consensus_record   # layer 3 -- standalone, never fed back into M1/M2
 
 # ---------------------------------------------------------------------------
 # Constants (all overridable via command-line args)
@@ -259,20 +270,366 @@ def fire_time(cluster: list) -> datetime:
 # Prompt fire -- calls build_prompt() for every game x model in a cluster
 # ---------------------------------------------------------------------------
 
+def run_m1_local(game: dict, model: str, sport: str, date: str,
+                 m1_scratch: Path) -> None:
+    """
+    Method 1 (frozen local baseline) for one game x model: build the
+    INPUT_CONTRACT fire_payload from the live game object, load + exec that
+    model's Section 8 function, run it through the EXISTING Layer B path
+    (validate_contract -> layer_b_math -> build_pick), and record both the
+    raw table and the pick dict. Never calls apply_method2 -- see
+    run_method1_local.py's independence guardrail; that discipline is
+    preserved here because this calls the exact same functions, not a copy.
+
+    No API, no web, no market data reaches the predictor's function -- only
+    build_fire_payload()'s team-level translation of the live game object.
+
+    Writes (UTF-8, atomic):
+        daily/{sport}/{date}/{game_id}/{model}_m1_table.json
+        daily/{sport}/{date}/{game_id}/{model}_m1_pick.json
+
+    Raises on any failure -- caller wraps this in its own try/except so one
+    model's M1 failure never blocks that same game's M2 fire or other models.
+    """
+    gid = game["game_id"]
+    fn = load_method1_fn(model, m1_scratch)
+    if fn is None:
+        raise RuntimeError(f"no Method 1 Section 8 function loaded for '{model}'")
+
+    payload = build_fire_payload(game, date)
+    obj = fn(payload)
+    scenarios, warnings = validate_contract(obj, gid)
+    for w in warnings:
+        print(f"  [M1 WARN] {model} {gid} -- {w}")
+    math_out = layer_b_math(scenarios)
+    odds = read_best_odds(game)
+    pick = build_pick(game, model, scenarios, obj["dispersion_verdict"], math_out, odds)
+    # --- STOP here. apply_method2() is intentionally never called (independence). ---
+
+    out_dir = PROJECT_ROOT / "daily" / sport / date / gid
+    out_dir.mkdir(parents=True, exist_ok=True)
+    save_json(out_dir / f"{model}_m1_table.json", obj)
+    save_json(out_dir / f"{model}_m1_pick.json", pick)
+
+    print(f"  [M1 OK]    {model} {gid} -- model_p={pick['model_p']:.4f} "
+          f"mean_total={pick['mean_total']:.3f} ml_units={pick['ml_units']}")
+
+
+# ---------------------------------------------------------------------------
+# Method 2 execution -- Option A (live API) vs Option B (local exec)
+#
+# Per owner sign-off (2026-07-02): Option B models (qwen, gemini) run their own
+# Section 8 / Execution Declaration code locally, same as Method 1 -- no API
+# call, byte-exact on fire-time inputs, cheaper. Only Option A models (kimi,
+# chatgpt, opus, deepseek) hit the live API.
+# ---------------------------------------------------------------------------
+
+M2_OPTION_A_MODELS = {"kimi", "chatgpt", "opus", "deepseek"}
+M2_OPTION_B_MODELS = {"qwen", "gemini"}
+
+
+def _gemini_input_adapter(fire_payload: dict, game_id: str) -> dict:
+    """
+    Translate the shared team-level fire_payload into gemini's OWN declared flat
+    input keys. Lives HERE (the M2 runner), never inside the frozen doc -- see
+    docs/OPEN_ITEMS.md item 2. away_starter_siera/home_starter_siera are a
+    documented substitution: gemini's manifest declared SIERA, the contract only
+    carries fip -- flagged, not a silent swap.
+    """
+    ta, tb, park = fire_payload["team_a"], fire_payload["team_b"], fire_payload["park"]
+    return {
+        "game_id":            game_id,
+        "away_lineup_wrc":    ta["offense"]["wrc_plus"],
+        "home_lineup_wrc":    tb["offense"]["wrc_plus"],
+        "away_starter_siera": ta["starter"]["fip"],   # SIERA<-fip substitution, documented
+        "home_starter_siera": tb["starter"]["fip"],
+        "park_factor":        park["park_factor_runs"],
+        "away_bp_fatigue_ip": ta["bullpen"].get("bullpen_ip_last_3d", 0.0),
+        "home_bp_fatigue_ip": tb["bullpen"].get("bullpen_ip_last_3d", 0.0),
+    }
+
+
+# qwen already matches the shared team_a/team_b/park/weather shape -- no adapter.
+M2_OPTION_B_ADAPTERS = {
+    "qwen":   lambda payload, game_id: payload,
+    "gemini": _gemini_input_adapter,
+}
+
+
+def _extract_code_after_execution_declaration(doc_text: str) -> str:
+    """
+    Method 2 docs use inconsistent heading conventions for their code fence
+    ("SECTION 8 -- EXECUTION DECLARATION" for qwen, "## 8. Execution
+    Declaration" for gemini) -- unlike Method 1's uniform "SECTION 8", so this
+    anchors on the phrase both share instead. Reuses FENCE_RE (author_method2.py)
+    for the actual fence match -- not a new parser, just a different anchor.
+    """
+    m = re.search(r"Execution Declaration", doc_text, re.IGNORECASE)
+    if not m:
+        raise ValueError("no 'Execution Declaration' heading found in Method 2 doc")
+    tail = doc_text[m.start():]
+    for lang, body in FENCE_RE.findall(tail):
+        if lang.lower() == "python":
+            return body.strip()
+    raise ValueError("no ```python fence found after Execution Declaration heading")
+
+
+# Option B call convention differs per doc (qwen: bare function; gemini: class
+# instantiate-then-method) -- looked up explicitly, never guessed.
+def _call_qwen_m2(ns: dict, payload: dict) -> dict:
+    return ns["generate_scenarios"](payload)
+
+
+def _call_gemini_m2(ns: dict, payload: dict) -> dict:
+    engine = ns["MLBPredictionEngineM2"]()
+    return engine.run_prediction(payload)
+
+
+M2_OPTION_B_CALLERS = {"qwen": _call_qwen_m2, "gemini": _call_gemini_m2}
+
+
+def load_method2_local_fn(model: str, scratch_dir: Path):
+    """
+    Extract + exec one Option B model's Method 2 doc, same isolation pattern as
+    run_method1_local.load_method1_fn (unique temp filename, never
+    sys.modules-registered, deleted after exec). Returns the doc's exec'd
+    namespace (dict) so the caller can invoke via M2_OPTION_B_CALLERS, or None
+    on any failure (caller logs and continues -- never crashes the cluster).
+    """
+    doc_path = (PROJECT_ROOT / "docs" / "methods" / "method2"
+                / f"method2_predictor_{model}_v1.md")
+    if not doc_path.exists():
+        print(f"  [M2 SKIP]  {model} -- no Method 2 predictor doc")
+        return None
+    try:
+        code = _extract_code_after_execution_declaration(
+            doc_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"  [M2 WARN]  {model} -- fence extraction failed: {exc}")
+        return None
+
+    tmp_path = scratch_dir / f"_m2_{model}_{uuid.uuid4().hex[:8]}.py"
+    try:
+        tmp_path.write_text(code, encoding="utf-8")
+        ns: dict = {}
+        exec(compile(code, str(tmp_path), "exec"), ns)
+        return ns
+    except Exception as exc:
+        print(f"  [M2 WARN]  {model} -- exec failed: {exc}")
+        return None
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def run_m2(game: dict, model: str, sport: str, date: str,
+          prompt_result: dict, m2_scratch: Path, mock_api: bool) -> None:
+    """
+    Method 2 for one game x model: Option A fires the live API (or a canned
+    mock response, money-safe); Option B execs the model's own code locally via
+    its input adapter. Both paths funnel through the SAME Layer B path
+    (validate_contract -> layer_b_math -> build_pick) as Method 1 -- never
+    apply_method2.
+
+    prompt_result is the dict build_prompt() already returned for this game x
+    model in the caller (fire_cluster) -- reused so the (system, user) prompt
+    is assembled exactly once, not rebuilt here.
+
+    Writes (UTF-8, atomic):
+        daily/{sport}/{date}/{game_id}/{model}_m2_raw.txt
+        daily/{sport}/{date}/{game_id}/{model}_m2_pick.json
+
+    Raises on failure -- caller wraps this in its own try/except.
+    """
+    gid = game["game_id"]
+
+    if model in M2_OPTION_B_MODELS:
+        ns = load_method2_local_fn(model, m2_scratch)
+        if ns is None:
+            raise RuntimeError(f"no Method 2 Option B code loaded for '{model}'")
+        payload = build_fire_payload(game, date)          # same team-level translator as M1
+        adapted = M2_OPTION_B_ADAPTERS[model](payload, gid)
+        obj = M2_OPTION_B_CALLERS[model](ns, adapted)
+        raw_text = "LOCAL_EXEC\n" + json.dumps(obj, indent=2, ensure_ascii=False)
+    elif model in M2_OPTION_A_MODELS:
+        if mock_api:
+            raw_text = _mock_m2_response(gid)
+        else:
+            raw_text = dispatch_model(model, prompt_result["system"], prompt_result["user"])
+        obj = extract_scenario_json(raw_text)
+    else:
+        # Not in EITHER set -- e.g. glm (no api_model_settings.json entry, no
+        # Method 2 doc). Must fail explicitly here, not silently fall into the
+        # API/mock branch above just because it isn't Option B.
+        raise RuntimeError(
+            f"'{model}' is not in the Method 2 roster (neither Option A nor "
+            f"Option B) -- no API entry and/or no predictor doc"
+        )
+
+    scenarios, warnings = validate_contract(obj, gid)
+    for w in warnings:
+        print(f"  [M2 WARN] {model} {gid} -- {w}")
+    math_out = layer_b_math(scenarios)
+    odds = read_best_odds(game)
+    pick = build_pick(game, model, scenarios, obj["dispersion_verdict"], math_out, odds)
+    # --- STOP here. apply_method2() is intentionally never called (independence). ---
+
+    out_dir = PROJECT_ROOT / "daily" / sport / date / gid
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"{model}_m2_raw.txt").write_text(raw_text, encoding="utf-8")
+    save_json(out_dir / f"{model}_m2_pick.json", pick)
+
+    exec_kind = "LOCAL" if model in M2_OPTION_B_MODELS else ("MOCK" if mock_api else "API")
+    print(f"  [M2 OK {exec_kind:5s}] {model} {gid} -- model_p={pick['model_p']:.4f} "
+          f"mean_total={pick['mean_total']:.3f} ml_units={pick['ml_units']}")
+
+
+def _mock_m2_response(game_id: str) -> str:
+    """
+    Canned, valid SCHEMA_CONTRACT response for money-safe dry runs -- no API
+    call, no cost. Weights sum to 1.0, no ties, sequential scenario_id,
+    total_runs consistent. Used only when mock_api=True (never in a real fire).
+    """
+    scenarios = [
+        {"scenario_id": 1, "title": "Mock Median Game", "weight": 0.40,
+         "team_a_runs": 4.50, "team_b_runs": 3.80, "total_runs": 8.30, "winner_flag_team_a": 1},
+        {"scenario_id": 2, "title": "Mock Pitchers Duel", "weight": 0.30,
+         "team_a_runs": 2.80, "team_b_runs": 3.20, "total_runs": 6.00, "winner_flag_team_a": 0},
+        {"scenario_id": 3, "title": "Mock Blowout Path", "weight": 0.30,
+         "team_a_runs": 6.10, "team_b_runs": 2.40, "total_runs": 8.50, "winner_flag_team_a": 1},
+    ]
+    obj = {"game_id": game_id, "dispersion_verdict": "OK", "scenarios": scenarios}
+    return "```json\n" + json.dumps(obj, indent=2) + "\n```"
+
+
+# ---------------------------------------------------------------------------
+# Consensus (layer 3) -- fed by the two Layer B pick dicts M1/M2 just wrote
+# ---------------------------------------------------------------------------
+
+def run_consensus(game: dict, model: str, sport: str, date: str) -> None:
+    """
+    Read {model}_m1_pick.json and {model}_m2_pick.json (just written by
+    run_m1_local / run_m2 above) and feed them into
+    consensus.build_consensus_record(). If either is missing (e.g. glm's M2
+    failed, or M1 itself failed), pass {} for that side -- build_consensus_record
+    and its consensus_ml/consensus_totals helpers already treat a missing
+    model_p/mean_total/side as "cannot compare" and log both legs as a PASS
+    with an explicit reason (see consensus.py); this never needs special-casing
+    here and never raises just because a leg is absent.
+
+    Neither predictor sees the other's raw output through this step -- only
+    their already-finished Layer B pick dicts are compared, read-only.
+
+    Writes: daily/{sport}/{date}/{game_id}/{model}_consensus.json
+    Raises only on a genuine consensus-module failure -- caller wraps this in
+    its own try/except.
+    """
+    gid = game["game_id"]
+    out_dir = PROJECT_ROOT / "daily" / sport / date / gid
+
+    m1_path = out_dir / f"{model}_m1_pick.json"
+    m2_path = out_dir / f"{model}_m2_pick.json"
+    pick1 = json.loads(m1_path.read_text(encoding="utf-8")) if m1_path.exists() else {}
+    pick2 = json.loads(m2_path.read_text(encoding="utf-8")) if m2_path.exists() else {}
+
+    if not pick1 and not pick2:
+        print(f"  [CONSENSUS SKIP] {model} {gid} -- neither M1 nor M2 pick available")
+
+    record = build_consensus_record(gid, pick1, pick2)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    save_json(out_dir / f"{model}_consensus.json", record)
+
+    print(f"  [CONSENSUS OK] {model} {gid} -- "
+          f"ML agree={record['ml']['agree']} final={record['ml']['final_unit']} | "
+          f"TOTALS agree={record['totals']['agree']} final={record['totals']['final_unit']}")
+
+
+# ---------------------------------------------------------------------------
+# Unified ledger -- daily/{sport}/{date}/_processed.json
+#
+# Retires _processed_m1.json (run_method1_local.py's own fixture-CLI ledger --
+# a different, still-valid standalone use case, untouched by this file) and the
+# old run_picks.py poll-loop ledger SHAPE ({"processed":[...], "failed":[...]}).
+# NOTE: this integrated watcher and a manually-started run_picks.py poll loop
+# must not be run concurrently against the same sport/date -- they would both
+# write daily/{sport}/{date}/_processed.json with incompatible shapes. Logged
+# in docs/OPEN_ITEMS.md; run_picks.py itself is not modified here.
+#
+# Schema: {"game_id:model": {"m1": "ok"|"failed", "m2": "ok"|"failed",
+#                            "consensus": "ok"|"failed"}}
+# A game x model is "done" only once all three stages have a status (success
+# OR legible failure both count as resolved -- resume never recomputes either).
+# ---------------------------------------------------------------------------
+
+LEDGER_STAGES = ("m1", "m2", "consensus")
+
+
+def load_ledger(path: Path) -> dict:
+    """Load the unified ledger. Corrupt/missing file -> start fresh, never crash."""
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def ledger_key(game_id: str, model: str) -> str:
+    return f"{game_id}:{model}"
+
+
+def stage_status(ledger: dict, game_id: str, model: str, stage: str):
+    """Return 'ok' | 'failed' | None (None = not yet resolved)."""
+    return ledger.get(ledger_key(game_id, model), {}).get(stage)
+
+
+def mark_stage(path: Path, ledger: dict, game_id: str, model: str,
+              stage: str, status: str) -> None:
+    """Record one stage's resolution and persist the ledger atomically."""
+    key = ledger.setdefault(ledger_key(game_id, model), {})
+    key[stage] = status
+    save_json(path, ledger)
+
+
+def game_model_done(ledger: dict, game_id: str, model: str) -> bool:
+    """True only once ALL THREE stages are resolved (success or failure)."""
+    entry = ledger.get(ledger_key(game_id, model), {})
+    return all(s in entry for s in LEDGER_STAGES)
+
+
 def fire_cluster(cluster: list, sport: str, date: str,
                  fired_path: Path, fired_doc: dict,
-                 dry_run: bool, ckey: str, ft_et: str) -> None:
+                 dry_run: bool, ckey: str, ft_et: str,
+                 ledger_path: Path, ledger: dict,
+                 mock_api: bool = False) -> None:
     """
-    For every game in the (already game-level-deduped) cluster x every model:
-      1. Call build_prompt() -- assembles and writes the prompt file
-      2. Log the result
-      3. Mark each game as fired in _fired.json
+    For every game in the (already game-level-deduped) cluster x every model,
+    THREE independently ledgered stages (m1, m2, consensus):
+      1. Call build_prompt() -- assembles and writes the Method 2 prompt file
+         (not itself a ledgered stage -- a prerequisite input to the m2 stage)
+      2. m1: Method 1 locally (build_fire_payload -> Section 8 fn -> Layer B ->
+         record table + pick) -- independent of step 1/3
+      3. m2: Option A models dispatch the live API (or a canned mock response
+         if mock_api=True); Option B models exec their own code locally via an
+         input adapter. Independent of step 2, same Layer B path, never
+         apply_method2.
+      4. consensus: read the m1/m2 pick dicts just written, feed both into
+         consensus.build_consensus_record(), record the result. A missing leg
+         (e.g. glm's m2) is handled by the consensus module itself -- see
+         run_consensus().
+      5. Mark each game as fired in _fired.json (separate from the ledger --
+         _fired.json is cluster/game-level dedup for the watcher's own trigger
+         logic; the ledger below is per-stage per-game-model resolution)
+
+    Each of the three stages is gated on the unified ledger: if already
+    resolved (success OR legible failure) for this game x model, it is SKIPPED,
+    not recomputed -- this is what makes a mid-slate crash/restart safe.
 
     ckey/ft_et are passed by the caller from the FULL cluster, so the dedup
     key stays stable even when this is a filtered subset of late-confirming
     games joining an already-fired cluster.
 
-    On error per game/model: log and continue -- never halt the cluster.
+    On error per game/model/stage: log, mark that stage 'failed' in the
+    ledger, and continue -- never halt the cluster.
     """
     now_et     = datetime.now(ET).strftime("%Y-%m-%dT%H:%M:%S ET")
     matchups   = ", ".join(
@@ -291,6 +648,15 @@ def fire_cluster(cluster: list, sport: str, date: str,
 
     print(f"  Models: {roster}\n")
 
+    # Method 1 loads a fresh temp module per model per call (see
+    # run_method1_local.load_method1_fn) -- one scratch dir shared across this
+    # whole watcher process, unique filenames per call, never sys.modules-
+    # registered, so no cross-model/cross-game leakage across the cluster loop.
+    m1_scratch = PROJECT_ROOT / "scripts" / "_m1_scratch"
+    m1_scratch.mkdir(parents=True, exist_ok=True)
+    m2_scratch = PROJECT_ROOT / "scripts" / "_m2_scratch"
+    m2_scratch.mkdir(parents=True, exist_ok=True)
+
     game_ids_fired = []
 
     for game in cluster:
@@ -303,10 +669,21 @@ def fire_cluster(cluster: list, sport: str, date: str,
             tag = f"[FIRE] {date} cluster={ckey} game={gid} model={model}"
 
             if dry_run:
-                # Dry-run: log what would fire without actually building prompts
-                print(f"  [DRY-RUN] {tag} -> would call build_prompt()")
+                # Dry-run: log what would fire without actually doing either step
+                print(f"  [DRY-RUN] {tag} -> would call build_prompt() + run_m1_local() + run_m2() + consensus")
                 continue
 
+            if game_model_done(ledger, gid, model):
+                print(f"  [SKIP]     {tag} -- all stages already resolved "
+                      f"({ledger.get(ledger_key(gid, model))})")
+                continue
+
+            # --- Method 2 prompt (independent of Method 1 below) -----------
+            # Not itself a ledgered stage -- a prerequisite input to m2 below.
+            # result stays None if build_prompt() raises -- Option A M2 dispatch
+            # below checks for that explicitly rather than crashing on a missing
+            # key. Option B models don't need a prompt at all.
+            result = None
             try:
                 result = build_prompt(
                     game_id    = gid,
@@ -322,6 +699,53 @@ def fire_cluster(cluster: list, sport: str, date: str,
                 print(f"  [ERROR] {tag}")
                 print(f"    {e}")
                 traceback.print_exc()
+
+            # --- m1: Method 1 local (independent of m2 below) ---------------
+            if stage_status(ledger, gid, model, "m1") is not None:
+                print(f"  [SKIP]     m1 {model} {gid} -- already resolved "
+                      f"({stage_status(ledger, gid, model, 'm1')})")
+            else:
+                try:
+                    run_m1_local(game, model, sport, date, m1_scratch)
+                    mark_stage(ledger_path, ledger, gid, model, "m1", "ok")
+                except Exception as e:
+                    print(f"  [M1 ERROR] {tag}")
+                    print(f"    {e}")
+                    traceback.print_exc()
+                    mark_stage(ledger_path, ledger, gid, model, "m1", "failed")
+
+            # --- m2: Method 2 execution (independent of m1 above) -----------
+            if stage_status(ledger, gid, model, "m2") is not None:
+                print(f"  [SKIP]     m2 {model} {gid} -- already resolved "
+                      f"({stage_status(ledger, gid, model, 'm2')})")
+            else:
+                try:
+                    if model in M2_OPTION_A_MODELS and result is None:
+                        raise RuntimeError(
+                            "no prompt available (build_prompt() failed above) -- "
+                            "cannot fire Option A API dispatch without it"
+                        )
+                    run_m2(game, model, sport, date, result, m2_scratch, mock_api)
+                    mark_stage(ledger_path, ledger, gid, model, "m2", "ok")
+                except Exception as e:
+                    print(f"  [M2 ERROR] {tag}")
+                    print(f"    {e}")
+                    traceback.print_exc()
+                    mark_stage(ledger_path, ledger, gid, model, "m2", "failed")
+
+            # --- consensus: reads m1/m2 pick dicts, never blocks on either --
+            if stage_status(ledger, gid, model, "consensus") is not None:
+                print(f"  [SKIP]     consensus {model} {gid} -- already resolved "
+                      f"({stage_status(ledger, gid, model, 'consensus')})")
+            else:
+                try:
+                    run_consensus(game, model, sport, date)
+                    mark_stage(ledger_path, ledger, gid, model, "consensus", "ok")
+                except Exception as e:
+                    print(f"  [CONSENSUS ERROR] {tag}")
+                    print(f"    {e}")
+                    traceback.print_exc()
+                    mark_stage(ledger_path, ledger, gid, model, "consensus", "failed")
 
         game_ids_fired.append(gid)
 
@@ -429,7 +853,8 @@ def all_first_pitches_passed(games: list) -> bool:
 # Main watcher loop
 # ---------------------------------------------------------------------------
 
-def run_watcher(sport: str, date: str, poll_secs: int, dry_run: bool) -> None:
+def run_watcher(sport: str, date: str, poll_secs: int, dry_run: bool,
+                mock_api: bool = False) -> None:
     """
     Main loop:
       1. Load games.json (warn if missing; keep polling -- fetch scripts may be running)
@@ -439,10 +864,11 @@ def run_watcher(sport: str, date: str, poll_secs: int, dry_run: bool) -> None:
       5. Exit when all games on the slate have started (no further action possible)
     """
     # -- Path setup -----------------------------------------------------------
-    daily_dir  = PROJECT_ROOT / "daily" / sport / date
-    data_dir   = PROJECT_ROOT / "data"  / sport / date
-    games_path = data_dir  / "games.json"
-    fired_path = daily_dir / "_fired.json"
+    daily_dir   = PROJECT_ROOT / "daily" / sport / date
+    data_dir    = PROJECT_ROOT / "data"  / sport / date
+    games_path  = data_dir  / "games.json"
+    fired_path  = daily_dir / "_fired.json"
+    ledger_path = daily_dir / "_processed.json"   # unified m1/m2/consensus ledger
 
     daily_dir.mkdir(parents=True, exist_ok=True)
 
@@ -455,10 +881,13 @@ def run_watcher(sport: str, date: str, poll_secs: int, dry_run: bool) -> None:
         print(mode_tag)
     print(f"{'='*60}\n")
 
-    # -- Load prior fired state (survives crash/restart) ---------------------
+    # -- Load prior fired state + unified ledger (both survive crash/restart) --
     fired_doc = load_fired(fired_path)
+    ledger    = load_ledger(ledger_path)
+    n_resolved = sum(1 for v in ledger.values() if all(s in v for s in LEDGER_STAGES))
     print(f"[STARTUP] Fired clusters already logged: {fired_doc['fired_clusters']}")
-    print(f"[STARTUP] Fired games already logged:    {len(fired_doc['fired_games'])}\n")
+    print(f"[STARTUP] Fired games already logged:    {len(fired_doc['fired_games'])}")
+    print(f"[STARTUP] Ledger entries: {len(ledger)}  fully resolved: {n_resolved}\n")
 
     tick = 0
 
@@ -539,39 +968,66 @@ def run_watcher(sport: str, date: str, poll_secs: int, dry_run: bool) -> None:
                 print(f"  [LATE-FIRE] cluster={ckey} -- earliest first pitch "
                       f"was {late_secs}s ago. Firing now with available data.")
 
-            fire_cluster(
-                cluster    = unfired,
-                sport      = sport,
-                date       = date,
-                fired_path = fired_path,
-                fired_doc  = fired_doc,
-                dry_run    = dry_run,
-                ckey       = ckey,
-                ft_et      = ft_et,
-            )
+            # Wrapped per the seam-3 hardening note: fire_cluster() now does
+            # substantially more work per cluster (M1 exec, M2 dispatch/exec,
+            # multi-file recording) than the original prompt-only version, so
+            # an unexpected exception here must not end the whole watcher --
+            # one cluster's failure must never sink the rest of the slate.
+            try:
+                fire_cluster(
+                    cluster     = unfired,
+                    sport       = sport,
+                    date        = date,
+                    fired_path  = fired_path,
+                    fired_doc   = fired_doc,
+                    dry_run     = dry_run,
+                    ckey        = ckey,
+                    ft_et       = ft_et,
+                    ledger_path = ledger_path,
+                    ledger      = ledger,
+                    mock_api    = mock_api,
+                )
+            except Exception as e:
+                print(f"  [CLUSTER ERROR] cluster={ckey} -- unexpected failure: {e}")
+                traceback.print_exc()
+                print(f"  [CLUSTER ERROR] cluster={ckey} -- continuing to next cluster/tick")
 
         # ── Exit condition ───────────────────────────────────────────────────
         # Exit when all games have started -- no further lineup confirmations
-        # can change anything we need to act on.
+        # can change anything we need to act on -- AND every confirmed game x
+        # model pair has all three ledger stages resolved (success or legible
+        # failure). "Fired" alone (cluster-attempted) is not enough -- a crash
+        # mid-cluster can leave a game fired-attempted but stages unresolved;
+        # the ledger is the real "every model x game pair is resolved" signal.
         if all_first_pitches_passed(games):
-            # Game-level completion check: every confirmed game has fired.
-            all_games_done = all(
-                g["game_id"] in fired_doc["fired_games"]
+            try:
+                roster_for_exit = sorted(load_model_roster())
+            except Exception:
+                roster_for_exit = []
+
+            unresolved = [
+                (g["game_id"], model)
                 for g in confirmed_games(games)
-            )
-            if all_games_done:
+                for model in roster_for_exit
+                if not game_model_done(ledger, g["game_id"], model)
+            ]
+
+            if not unresolved:
                 print(f"\n{'='*60}")
                 print(f"  WATCHER COMPLETE  {sport.upper()}  {date}")
-                print(f"  All first pitches passed. All confirmed clusters fired.")
+                print(f"  All first pitches passed. Every game x model pair resolved.")
                 print(f"  Fired clusters : {fired_doc['fired_clusters']}")
                 print(f"  Fired games    : {len(fired_doc['fired_games'])}")
+                print(f"  Ledger entries : {len(ledger)}")
                 print(f"{'='*60}\n")
                 return
             else:
-                # Some games confirmed but cluster didn't fire -- shouldn't happen
-                # but keep polling briefly rather than exit with unfired games
-                print(f"  [WARN] All pitches passed but some clusters unfired. "
-                      f"One more tick...")
+                # Some games confirmed but a stage didn't resolve -- shouldn't
+                # happen once fire_cluster() has run, but keep polling briefly
+                # rather than exit with unresolved game x model pairs.
+                print(f"  [WARN] All pitches passed but {len(unresolved)} game x model "
+                      f"pair(s) unresolved: {unresolved[:5]}"
+                      f"{' ...' if len(unresolved) > 5 else ''}  One more tick...")
 
         # ── Sleep until next poll ────────────────────────────────────────────
         print(f"  Sleeping {poll_secs}s...", end="\r", flush=True)
@@ -602,6 +1058,12 @@ if __name__ == "__main__":
         "--dry-run", dest="dry_run", action="store_true",
         help="Assemble prompts but do not call any model API. Logs what would fire.",
     )
+    parser.add_argument(
+        "--mock-m2-api", dest="mock_api", action="store_true",
+        help="Money-safe: Option A Method 2 models get a canned valid SCHEMA_CONTRACT "
+             "response instead of a real API call. Option B models (qwen, gemini) still "
+             "run their real local code (no API either way). Method 1 is always local.",
+    )
     args = parser.parse_args()
 
     try:
@@ -610,6 +1072,7 @@ if __name__ == "__main__":
             date       = args.date,
             poll_secs  = args.poll_interval,
             dry_run    = args.dry_run,
+            mock_api   = args.mock_api,
         )
     except KeyboardInterrupt:
         print("\n[SHUTDOWN] Watcher stopped by user. _fired.json is up to date.")
