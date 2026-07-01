@@ -44,11 +44,22 @@ calls are cheap relative to a real-money model). Building field-by-field; status
     (2026-07-03): real MLB Stats API season-stats call for true TBF-based
     percentages and real HR-allowed/IP, not the K/9-BB/9 static-file approximation.
     days_rest/gs are pure schedule arithmetic, no new source needed.
-  - weather re-encoding: fetch_weather.py has wind_mph/wind_dir AND already
-    computes wind_cf_angle_deg (wind direction vs venue's CF bearing, via its
-    existing CF_BEARINGS table) — the raw geometry for wind_effect
-    (out_to_lf/in_from/cross/calm) already exists, just not collapsed into
-    that label yet. Real transform, not a new fetch. NOT YET JOINED.
+  - **weather.wind_speed_mph / wind_effect / available — REAL, joined
+    2026-07-04.** fetch_weather.py's `wind_mph` field renamed to
+    `wind_speed_mph` (INPUT_CONTRACT naming). New `wind_effect_label()`
+    combines already-fetched wind_to_deg/wind_from_deg with the existing
+    CF_BEARINGS table into out_to_lf/cf/rf, in_from_lf/cf/rf, cross, or calm
+    (this module's own documented 45°/135° angular split + 6mph calm
+    threshold — flagged as a reasonable convention, not an external
+    standard). No new fetch. These are fire-time FORECAST values (Open-Meteo's
+    forecast for the game's start hour), not historical stats — the leakage
+    rule (config.assert_no_leakage) does not apply; there is no
+    stats_through_date cutoff for a forecast of a game that hasn't happened
+    yet. `build_fire_payload()` reads real values if `context.weather` has
+    them, neutral (calm/0mph/unavailable) fallback otherwise. Verified live
+    2026-07-01: SD@CHC real SW wind (13.3mph, wind_to=44°) vs Wrigley's
+    verified CF bearing (43°) correctly computed `out_to_cf`
+    (wind_cf_angle_deg=1° — textbook "wind blowing out at Wrigley").
   - runs_per_game (<- rs_per_game) and starter era/fip/hand/ip ARE real, fetched,
     and used as-is (direct renames only, no substitution).
   - stats_through_date bug FIXED 2026-07-03: was hardcoded to slate_date itself;

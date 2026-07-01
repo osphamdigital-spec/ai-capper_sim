@@ -238,12 +238,29 @@ def build_fire_payload(game: dict, slate_date: str) -> dict:
     away_bullpen = _bullpen_block(ctx.get("bullpen_away", {}) or {}, "team_a", neutral_fields)
     home_bullpen = _bullpen_block(ctx.get("bullpen_home", {}) or {}, "team_b", neutral_fields)
 
+    # Weather: real wind_speed_mph/wind_effect if fetch_weather.py has computed
+    # them (2026-07-04 -- combines its already-fetched wind direction with its
+    # existing CF_BEARINGS table, no new fetch); neutral fallback otherwise.
+    # These are fire-time FORECAST values (Open-Meteo's forecast for the game's
+    # start hour), not historical stats -- the leakage rule does not apply;
+    # there's no stats_through_date cutoff for a forecast of a future game.
+    if wx.get("wind_effect") is not None and wx.get("wind_speed_mph") is not None:
+        wind_speed_mph = wx["wind_speed_mph"]
+        wind_effect    = wx["wind_effect"]
+        weather_available = True
+    else:
+        wind_speed_mph = 0
+        wind_effect    = "calm"
+        weather_available = False
+        neutral_fields += [
+            "weather.wind_speed_mph", "weather.wind_effect", "weather.available",
+        ]
+
     # Still-neutral fields not yet joined by any fetch-and-join step (see
     # docs/OPEN_ITEMS.md item 1) -- logged so the count visibly drops as each
-    # slice lands. Weather/offense/starter neutrality is set unconditionally
-    # by the _neutral_* helpers below, so listed here rather than detected.
+    # slice lands. Offense/starter neutrality is set unconditionally by the
+    # _neutral_* helpers below, so listed here rather than detected.
     neutral_fields += [
-        "weather.wind_speed_mph", "weather.wind_effect", "weather.available",
         "team_a.offense.wrc_plus", "team_a.offense.team_woba", "team_a.offense.team_iso",
         "team_a.offense.team_k_pct", "team_a.offense.team_bb_pct", "team_a.offense.vs_hand",
         "team_b.offense.wrc_plus", "team_b.offense.team_woba", "team_b.offense.team_iso",
@@ -269,9 +286,9 @@ def build_fire_payload(game: dict, slate_date: str) -> dict:
         },
         "weather": {
             "temp_f":          wx.get("temp_f", 70) if wx.get("temp_f") is not None else 70,
-            "wind_speed_mph":  0,            # neutral -- real encoding not fetched (wind_mph differs)
-            "wind_effect":     "calm",       # neutral
-            "available":       False,        # honest -- skip weather adjustment
+            "wind_speed_mph":  wind_speed_mph,
+            "wind_effect":     wind_effect,
+            "available":       weather_available,
         },
         "team_a": {
             "label":   "away",

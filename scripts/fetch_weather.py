@@ -299,6 +299,70 @@ CF_BEARINGS: dict[str, tuple[int, bool] | None] = {
 }
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# WIND_EFFECT TRANSFORM (INPUT_CONTRACT field, no new fetch)
+#
+# Combines wind_to_deg/wind_from_deg (Open-Meteo, already fetched above) with
+# cf_bearing_deg (CF_BEARINGS, already in this file) into the fixed label
+# vocabulary docs/INPUT_CONTRACT.md defines: out_to_lf/cf/rf, in_from_lf/cf/rf,
+# cross, calm. These are FIRE-TIME FORECAST values (a forward-looking Open-Meteo
+# forecast for the game's start hour), not historical stats -- the leakage rule
+# (config.assert_no_leakage) does not apply here; there is nothing to check
+# against a stats_through_date cutoff for a forecast of a game that hasn't
+# happened yet.
+#
+# Geometry (this module's own documented convention, not an external standard):
+#   signed_delta(deg) = angle of `deg` relative to cf_bearing_deg, -180..+180,
+#     positive = clockwise from CF bearing = toward the RF side (standing at
+#     home plate facing CF, RF is on your right / clockwise; LF is on your
+#     left / counter-clockwise -- standard MLB field orientation).
+#   |signed_delta(wind_to_deg)| <= 45   -> "out_to_*" (wind blows toward the
+#     outfield along/near the CF axis); sub-label by signed_delta: < -15 lf,
+#     > 15 rf, else cf.
+#   |signed_delta(wind_to_deg)| >= 135  -> "in_from_*" (wind blows back toward
+#     home plate); sub-label uses signed_delta(wind_from_deg) -- the side the
+#     wind is actually coming FROM, which is the intuitive reading of
+#     "in_from_lf" etc.
+#   otherwise                           -> "cross" (blowing across the field,
+#     not meaningfully aiding or suppressing carry in an out/in sense).
+#   wind_speed_mph < CALM_THRESHOLD_MPH -> "calm" regardless of angle.
+# The 45/135 split and the 6mph calm threshold are this module's own reasonable
+# symmetric choices, not derived from an external authoritative source --
+# flagged here rather than presented as more precise than they are.
+# ─────────────────────────────────────────────────────────────────────────────
+
+CALM_THRESHOLD_MPH = 6
+
+
+def _signed_delta(deg: float, cf_bearing_deg: float) -> float:
+    """Signed angle of `deg` relative to cf_bearing_deg, in (-180, 180]."""
+    return ((deg - cf_bearing_deg + 180) % 360) - 180
+
+
+def wind_effect_label(wind_speed_mph, wind_to_deg, wind_from_deg, cf_bearing_deg):
+    """
+    Return one of out_to_lf/out_to_cf/out_to_rf/in_from_lf/in_from_cf/
+    in_from_rf/cross/calm, or None if it can't be computed (missing wind data
+    or no cf_bearing_deg for this venue -- dome, or an unmapped team name).
+    """
+    if wind_speed_mph is None or wind_to_deg is None or cf_bearing_deg is None:
+        return None
+    if wind_speed_mph < CALM_THRESHOLD_MPH:
+        return "calm"
+
+    delta_to = _signed_delta(wind_to_deg, cf_bearing_deg)
+    if abs(delta_to) <= 45:
+        side = "lf" if delta_to < -15 else "rf" if delta_to > 15 else "cf"
+        return f"out_to_{side}"
+
+    if abs(delta_to) >= 135 and wind_from_deg is not None:
+        delta_from = _signed_delta(wind_from_deg, cf_bearing_deg)
+        side = "lf" if delta_from < -15 else "rf" if delta_from > 15 else "cf"
+        return f"in_from_{side}"
+
+    return "cross"
+
+
 # WMO weather interpretation codes → human-readable description
 # Source: Open-Meteo docs / WMO 306 standard
 WMO_CODES = {
@@ -413,7 +477,7 @@ def extract_game_hour_weather(forecast: dict, commence_et: str) -> dict:
       ["2026-06-01T00:00", "2026-06-01T01:00", ...]
     We match by constructing the target hour string: "YYYY-MM-DDTHH:00"
 
-    Returns a dict with temp_f, wind_mph, wind_dir, wind_from_deg, wind_to_deg,
+    Returns a dict with temp_f, wind_speed_mph, wind_dir, wind_from_deg, wind_to_deg,
     wind_gust_mph, humidity_pct, pressure_hpa, precipitation_pct, conditions.
     Returns all-None dict if the game hour isn't in the forecast window.
 
@@ -422,7 +486,7 @@ def extract_game_hour_weather(forecast: dict, commence_et: str) -> dict:
     wind_to_deg:   (wind_from_deg + 180) % 360 — direction wind blows TOWARD.
     """
     empty = {
-        "temp_f": None, "wind_mph": None, "wind_dir": None,
+        "temp_f": None, "wind_speed_mph": None, "wind_dir": None,
         "wind_from_deg": None, "wind_to_deg": None,
         "wind_gust_mph": None, "humidity_pct": None, "pressure_hpa": None,
         "precipitation_pct": None, "conditions": None,
@@ -474,7 +538,7 @@ def extract_game_hour_weather(forecast: dict, commence_et: str) -> dict:
 
     return {
         "temp_f":            round(temp_f, 1)    if temp_f    is not None else None,
-        "wind_mph":          round(wind_mph, 1)  if wind_mph  is not None else None,
+        "wind_speed_mph":    round(wind_mph, 1)  if wind_mph  is not None else None,
         "wind_dir":          degrees_to_compass(wind_deg),
         "wind_from_deg":     wind_from_deg,
         "wind_to_deg":       wind_to_deg,
@@ -512,7 +576,7 @@ def build_weather_entry(
     if is_dome:
         entry.update({
             "temp_f":            None,
-            "wind_mph":          None,
+            "wind_speed_mph":    None,
             "wind_dir":          None,
             "wind_from_deg":     None,
             "wind_to_deg":       None,
@@ -524,13 +588,15 @@ def build_weather_entry(
             "cf_bearing_deg":    None,
             "cf_bearing_est":    False,
             "wind_cf_angle_deg": None,
+            "wind_effect":       None,
+            "available":         False,   # INPUT_CONTRACT field -- dome, honestly unavailable
             "note":              "Indoor stadium — weather not applicable",
             "source":            None,
             "source_priority":   None,
         })
     else:
         fallback = {
-            "temp_f": None, "wind_mph": None, "wind_dir": None,
+            "temp_f": None, "wind_speed_mph": None, "wind_dir": None,
             "wind_from_deg": None, "wind_to_deg": None,
             "wind_gust_mph": None, "humidity_pct": None, "pressure_hpa": None,
             "precipitation_pct": None, "conditions": None,
@@ -556,6 +622,17 @@ def build_weather_entry(
             entry["wind_cf_angle_deg"] = round(min(diff, 360 - diff))
         else:
             entry["wind_cf_angle_deg"] = None
+
+        # wind_effect (INPUT_CONTRACT field): out_to_lf/cf/rf, in_from_lf/cf/rf,
+        # cross, or calm -- computed from data already fetched above (wind_to_deg,
+        # wind_from_deg, cf_bearing_deg), not a new fetch. See wind_effect_label().
+        entry["wind_effect"] = wind_effect_label(
+            entry.get("wind_speed_mph"), entry.get("wind_to_deg"),
+            entry.get("wind_from_deg"), cf_bearing,
+        )
+        # available (INPUT_CONTRACT field): True only when wind_effect was
+        # actually computable (real speed + real bearing, not an estimate gap).
+        entry["available"] = entry["wind_effect"] is not None
 
         if stadium["roof"] == "retractable":
             entry["note"] = "Retractable roof — may be open or closed at game time"
@@ -630,7 +707,7 @@ def fetch_weather(date: str = None):
             # Format a quick summary line
             if weather_values and weather_values.get("temp_f") is not None:
                 t  = weather_values["temp_f"]
-                w  = weather_values["wind_mph"]
+                w  = weather_values["wind_speed_mph"]
                 g  = weather_values.get("wind_gust_mph")
                 wd = weather_values["wind_dir"]
                 c  = weather_values["conditions"]
