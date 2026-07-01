@@ -1,8 +1,16 @@
 """
-build_prompt.py -- JIT single-fire prompt builder for ai-capper_sim (build step 3 of 7)
+build_prompt.py -- JIT single-fire prompt builder for METHOD 2 (live API predictor)
 
 For one confirmed game + one model, assembles the (system_prompt, user_prompt) pair
 that gets sent to that model's API at fire time.
+
+Two-predictor pivot note: this builder is Method 2's prompt assembler only. Method 1
+is the frozen local baseline (scripts/run_method1_local.py) -- it never calls an API
+and never goes through this file. Method 2's Option A models (kimi, chatgpt, opus,
+deepseek) are fired via this prompt + dispatch_model(); Method 2's Option B models
+(qwen, gemini) run their own code locally (same reuse pattern as Method 1) and never
+call build_prompt() either -- their input adapter lives in the M2 local-exec runner,
+never in this file or in the frozen docs.
 
 This script does NOT call any API and does NOT compute any math.
 It only assembles prompt text from disk data.
@@ -99,19 +107,25 @@ def load_system_prompt():
 
 
 # ---------------------------------------------------------------------------
-# load_method_doc
+# load_method_doc  -- Method 2's predictor doc (repointed post-pivot)
 # ---------------------------------------------------------------------------
 def load_method_doc(model):
     """
-    Load a model's method document fresh from disk every fire.
-    Path: docs/methods/method_{model}_sim_v1.md
-    A v1->v2 promotion takes effect automatically on next fire.
+    Load a model's Method 2 predictor document fresh from disk every fire.
+    Path: docs/methods/method2/method2_predictor_{model}_v1.md
+
+    This used to load Method 1's frozen doc (method_{model}_sim_v1.md) back when
+    Method 1 fired live. Method 1 now runs locally (run_method1_local.py) and never
+    calls this function -- everything that reaches build_prompt() is a Method 2
+    fire, so this loads Method 2's doc. A v1->v2 promotion takes effect
+    automatically on next fire.
     """
-    method_path = ROOT / "docs" / "methods" / f"method_{model}_sim_v1.md"
+    method_path = (ROOT / "docs" / "methods" / "method2"
+                   / f"method2_predictor_{model}_v1.md")
     if not method_path.exists():
         raise FileNotFoundError(
-            f"Method document missing for model '{model}': {method_path}\n"
-            f"  Run method-authoring step or check docs/model_roster.md."
+            f"Method 2 predictor document missing for model '{model}': {method_path}\n"
+            f"  Run the Method 2 authoring step or check docs/model_roster.md."
         )
     return method_path.read_text(encoding="utf-8").strip()
 
