@@ -2,14 +2,16 @@
 
 ## LIVE-FIRE WIRING (two-predictor pivot, current as of 2026-07-02) — start here
 
-### 1. M1 DATA GAP — BLOCKING for real-money firing (fetch-and-join IN PROGRESS)
-Today's fetch pipeline does not produce, or produces under a different name/shape,
-several fields docs/INPUT_CONTRACT.md defines. `scripts/run_method1_local.py`'s
-`build_fire_payload()` neutral-defaults every one of these rather than fabricate a
-number, which means **live Method 1 runs on a materially thin dataset until each
-field below is joined for real**. A source map + sequencing plan was approved
-2026-07-03 (real data over approximation for every open sub-decision — extra API
-calls are cheap relative to a real-money model). Building field-by-field; status:
+### 1. M1 DATA GAP (2026-07-05: all fields now REAL — see caveats before declaring done)
+Today's fetch pipeline previously did not produce, or produced under a different
+name/shape, several fields docs/INPUT_CONTRACT.md defines. `scripts/run_method1_local.py`'s
+`build_fire_payload()` neutral-defaulted every one of these rather than fabricate a
+number. A source map + sequencing plan was approved 2026-07-03 (real data over
+approximation for every open sub-decision — extra API calls are cheap relative to a
+real-money model), built field-by-field across 5 slices. **Full-chain smoke test
+2026-07-05 (real fixture, all 5 fetch scripts run in the correct order) showed
+`[M1 WARN] ... 0 fields neutral-defaulted` — every INPUT_CONTRACT field this runner
+populates is now real, none neutral-defaulted, on that fixture.** Per-field history:
 
   - **park_factor_runs / park_factor_hr — REAL, joined 2026-07-03.**
     `scripts/fetch_park_factors.py` (new) joins `data/mlb/park_factors_all.txt`
@@ -59,11 +61,31 @@ calls are cheap relative to a real-money model). Building field-by-field; status
     on an injected pre-file-mtime cutoff and pass cleanly otherwise;
     neutral-field count dropped 35→23 (12 fields: 6×2 teams) in a real join;
     flowed into a real kimi Method 1 pick.
-  - starter k_pct, bb_pct, gb_pct, hr9, days_rest, gs — NOT YET JOINED. gb_pct
-    is real and direct (pitchers_season_ld_gb_fb.txt). k_pct/bb_pct/hr9 decision
-    (2026-07-03): real MLB Stats API season-stats call for true TBF-based
-    percentages and real HR-allowed/IP, not the K/9-BB/9 static-file approximation.
-    days_rest/gs are pure schedule arithmetic, no new source needed.
+  - **starter k_pct, bb_pct, hr9, gs, gb_pct, days_rest — REAL, joined
+    2026-07-05.** k_pct/bb_pct/hr9/gs come from the SAME MLB Stats API
+    `/people/{id}` response `fetch_pitchers.py` already calls for era/fip --
+    just not previously extracted (`battersFaced`, `gamesStarted` were sitting
+    unused in the response). k_pct/bb_pct are real TBF-based percentages
+    (strikeOuts/battersFaced, baseOnBalls/battersFaced), not the K/9-BB/9
+    static-file approximation. hr9 = real homeRuns/inningsPitched. gb_pct is a
+    real direct join from pitchers_season_ld_gb_fb.txt (parsed via the
+    existing `parse_pitchers()` in fetch_method2_bundle.py, reused not
+    rewritten; leakage checked via file mtime through the same shared
+    `config.assert_no_leakage()`, same situation as the splits files --
+    no per-record date inside the file). days_rest is a NEW real call
+    (`fetch_days_rest()`, one extra `stats=gameLog` request per starter,
+    scanning for their most recent real start before slate_date -- None only
+    on a genuine debut, never fabricated). `run_method1_local.py`'s
+    `_neutral_starter()` renamed to `_starter_block()` now that it's no
+    longer neutral-only. Note: `gs` was not previously tracked in the
+    neutral-field instrumentation at all (an omission, not a real field) --
+    now tracked correctly, so the "35 baseline" figure from earlier slices
+    undercounts by 2 (the gs slots) relative to a from-scratch recount;
+    the field-drop deltas reported per slice are still internally consistent.
+    Verified live 2026-07-05 (real TEX@CLE probable starters MacKenzie
+    Gore/Joey Cantillo): k_pct=25.26/23.61, bb_pct=9.9/10.83, hr9=0.79/1.26,
+    gs=17/17, gb_pct=37.1/41.4, days_rest=6/5 -- all real, cross-checked by
+    hand against the raw API response (97 K / 384 TBF = 25.26% exactly).
   - **weather.wind_speed_mph / wind_effect / available — REAL, joined
     2026-07-04.** fetch_weather.py's `wind_mph` field renamed to
     `wind_speed_mph` (INPUT_CONTRACT naming). New `wind_effect_label()`
@@ -90,7 +112,18 @@ calls are cheap relative to a real-money model). Building field-by-field; status
     not a duplicated per-script check. Static multi-year tables (park factors)
     are exempt by construction, not by a per-record date check.
 
-**Not production-ready for real money until every field above reads REAL.**
+**All fields real as of 2026-07-05 (single-fixture smoke test) — still NOT
+declared production-ready.** Two things remain outstanding before that
+declaration: (1) a real (non-mock) end-to-end watcher run across a full live
+slate — every verification so far has been single-fixture/single-game, run
+manually, joins invoked in a hand-picked order; the integrated
+`run_lineup_watcher.py` flow calling all 5 fetch scripts + Method 1 + Method 2
++ consensus, unattended, across a real multi-game slate has not been proven.
+(2) A real (non-mock) Option A Method 2 API smoke test — Method 2's live API
+dispatch (kimi/chatgpt/opus/deepseek) has only been exercised via
+`--mock-m2-api`; no real API call has been fired through the integrated path.
+Only remaining permanently-neutral field: `doubleheader` (always 0, real
+detection not built — low priority, rare/edge case).
 
 ### 2. M2 input adapter (gemini flat-key + SIERA<-fip)
 gemini's Method 2 doc declares flat, differently-named input keys (`away_lineup_wrc`,

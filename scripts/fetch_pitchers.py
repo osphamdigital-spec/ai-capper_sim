@@ -36,9 +36,13 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import date as date_cls, datetime, timedelta, timezone
 from pathlib import Path
 from tz_util import ET
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fetch_method2_bundle import parse_pitchers   # reused, not rewritten (gb_pct)
+from config import assert_no_leakage               # shared, not duplicated
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -135,6 +139,46 @@ def fetch_player(player_id: int, season: str) -> dict | None:
     return data["people"][0]
 
 
+def fetch_days_rest(player_id: int, season: str, slate_date: str) -> int | None:
+    """
+    Real days_rest: calendar days between the pitcher's most recent START
+    (gamesStarted >= 1 on that date) strictly before slate_date, and
+    slate_date itself. Same game-log endpoint pattern as
+    fetch_teamstats.fetch_l10_rsg -- one call, filtered to starts only
+    (a reliever appearance on a "start" day would be gamesStarted=0 and is
+    correctly excluded).
+
+    Returns None if no prior start is found this season (debut) or the call
+    fails -- caller falls back to the existing gs==0/ip==0 debut convention,
+    never fabricates a number.
+    """
+    data = api_get(f"{MLB_API_BASE}/people/{player_id}/stats", {
+        "stats": "gameLog", "season": season, "group": "pitching",
+    })
+    if not data:
+        return None
+
+    splits = []
+    for stat_block in data.get("stats", []):
+        splits = stat_block.get("splits", [])
+        if splits:
+            break
+    if not splits:
+        return None
+
+    start_dates = [
+        s.get("date") for s in splits
+        if s.get("date", "") < slate_date and (s.get("stat", {}).get("gamesStarted") or 0) >= 1
+    ]
+    if not start_dates:
+        return None
+
+    last_start = max(start_dates)
+    d1 = date_cls.fromisoformat(last_start)
+    d2 = date_cls.fromisoformat(slate_date)
+    return (d2 - d1).days
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # PARSING — raw API data → canonical context fields
 # ─────────────────────────────────────────────────────────────────────────────
@@ -160,6 +204,11 @@ def parse_player_stats(player_data: dict) -> dict:
         "home_runs":       None,   # HR  (homeRuns)
         "walks":           None,   # BB  (baseOnBalls)
         "hit_batters":     None,   # HBP (hitBatsmen)
+        # Added 2026-07-05 (M1 fetch-and-join slice 5) -- same API response,
+        # just not previously extracted. battersFaced/gamesStarted give real
+        # TBF-based k_pct/bb_pct and real gs, not an approximation.
+        "batters_faced":   None,   # TBF (battersFaced)
+        "games_started":   None,   # GS  (gamesStarted)
     }
 
     if not player_data:
@@ -192,17 +241,24 @@ def parse_player_stats(player_data: dict) -> dict:
                 result["home_runs"]       = s.get("homeRuns")
                 result["walks"]           = s.get("baseOnBalls")
                 result["hit_batters"]     = s.get("hitBatsmen")
+                result["batters_faced"]   = s.get("battersFaced")
+                result["games_started"]   = s.get("gamesStarted")
                 break
 
     return result
 
 
-def build_pitcher_entry(probable_pitcher: dict, player_data: dict) -> dict | None:
+def build_pitcher_entry(probable_pitcher: dict, player_data: dict,
+                        gb_pct: float | None = None,
+                        days_rest: int | None = None) -> dict | None:
     """
     Build the canonical pitcher context entry from schedule + player data.
 
     probable_pitcher: the probablePitcher object from the schedule response
     player_data:      the people[0] object from the /people/{id} response
+    gb_pct:           real, from pitchers_season_ld_gb_fb.txt (caller looks up
+                      by name -- see fetch_pitchers() main loop)
+    days_rest:        real, from fetch_days_rest() (caller's responsibility)
 
     Returns None if no probable pitcher was announced for this game.
     """
@@ -210,6 +266,14 @@ def build_pitcher_entry(probable_pitcher: dict, player_data: dict) -> dict | Non
         return None
 
     stats = parse_player_stats(player_data)
+
+    # Real TBF-based k_pct/bb_pct and real hr9 -- same API response already
+    # fetched above, just not previously extracted (2026-07-05, M1 slice 5).
+    tbf = stats["batters_faced"]
+    ip  = stats["innings_pitched"]
+    k_pct = round(stats["strikeouts"] / tbf * 100, 2) if (stats["strikeouts"] is not None and tbf) else None
+    bb_pct = round(stats["walks"] / tbf * 100, 2) if (stats["walks"] is not None and tbf) else None
+    hr9 = round(stats["home_runs"] / float(ip) * 9, 2) if (stats["home_runs"] is not None and ip) else None
 
     return {
         # ── Identity ───────────────────────────────────────────────
@@ -232,6 +296,14 @@ def build_pitcher_entry(probable_pitcher: dict, player_data: dict) -> dict | Non
         "home_runs":       stats["home_runs"],
         "walks":           stats["walks"],
         "hit_batters":     stats["hit_batters"],
+
+        # ── Real rate stats (M1 slice 5, 2026-07-05) ──────────────
+        "k_pct":     k_pct,
+        "bb_pct":    bb_pct,
+        "hr9":       hr9,
+        "gs":        stats["games_started"],
+        "gb_pct":    gb_pct,        # None if pitcher not found in the static file
+        "days_rest": days_rest,    # None if no prior start found (debut) or call failed
 
         # ── Provenance ────────────────────────────────────────────
         "source":          "mlb_official",
@@ -274,6 +346,22 @@ def fetch_pitchers(date: str = None, show_api: bool = False):
         games = json.load(f)
 
     print(f"Loaded {len(games)} games from games.json\n")
+
+    # ── gb_pct static file (real, direct) ─────────────────────────────────────
+    # Leakage: this file carries no per-record date field (same situation as
+    # the splits files) -- file mtime is the as-of proxy, checked through the
+    # SAME shared config.assert_no_leakage(), not a new check.
+    gb_path = project_root / "data" / "mlb" / "pitchers_season_ld_gb_fb.txt"
+    stats_through_date = (datetime.strptime(target_date, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+    if gb_path.exists():
+        gb_mtime = datetime.fromtimestamp(gb_path.stat().st_mtime).strftime("%Y-%m-%d")
+        assert_no_leakage([{"date": gb_mtime}], stats_through_date, date_key="date")
+        gb_by_name = parse_pitchers(gb_path)
+        print(f"  gb_pct source: {gb_path.name} ({len(gb_by_name)} pitchers, "
+              f"mtime={gb_mtime}, leakage check passed)\n")
+    else:
+        gb_by_name = {}
+        print(f"  WARNING: {gb_path.name} not found -- gb_pct will be null\n")
 
     # ── Step 1: Fetch MLB schedule ────────────────────────────────────────────
     print("Step 1: Fetching MLB Stats API schedule with probable pitchers...")
@@ -326,9 +414,14 @@ def fetch_pitchers(date: str = None, show_api: bool = False):
 
     # ── Step 3: Fetch player details + stats for each pitcher ─────────────────
     pitcher_id_to_data = {}
+    pitcher_id_to_days_rest = {}
     for pid, pp in sorted(pitcher_id_to_pp.items(), key=lambda x: x[1].get("fullName", "")):
         player_data = fetch_player(pid, season)
         pitcher_id_to_data[pid] = player_data
+        # One extra call per pitcher for real days_rest (game-log scan for
+        # their most recent start before target_date). None = debut or the
+        # call failed -- caller falls back to the existing debut convention.
+        pitcher_id_to_days_rest[pid] = fetch_days_rest(pid, season, target_date)
 
         if show_api and player_data:
             print(f"\n--- RAW PLAYER RESPONSE: {pp.get('fullName')} ---")
@@ -392,14 +485,23 @@ def fetch_pitchers(date: str = None, show_api: bool = False):
         away_pp = mlb_game["teams"]["away"].get("probablePitcher")
         home_pp = mlb_game["teams"]["home"].get("probablePitcher")
 
+        # gb_pct lookup by pitcher name (static file, real, direct) -- None if
+        # not found, never fabricated.
+        away_gb_pct = gb_by_name.get(away_pp["fullName"], {}).get("GB%") if away_pp else None
+        home_gb_pct = gb_by_name.get(home_pp["fullName"], {}).get("GB%") if home_pp else None
+
         # Build canonical pitcher entries from fresh API data
         away_pitcher = build_pitcher_entry(
             away_pp,
             pitcher_id_to_data.get(away_pp["id"]) if away_pp else None,
+            gb_pct=away_gb_pct,
+            days_rest=pitcher_id_to_days_rest.get(away_pp["id"]) if away_pp else None,
         )
         home_pitcher = build_pitcher_entry(
             home_pp,
             pitcher_id_to_data.get(home_pp["id"]) if home_pp else None,
+            gb_pct=home_gb_pct,
+            days_rest=pitcher_id_to_days_rest.get(home_pp["id"]) if home_pp else None,
         )
 
         # Track games where pitchers are TBD

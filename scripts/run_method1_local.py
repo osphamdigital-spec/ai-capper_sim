@@ -117,21 +117,38 @@ LEAGUE_AVG_WRC     = 100
 LEAGUE_AVG_ISO     = 0.150
 
 
-def _neutral_starter(real: dict) -> dict:
-    """One team's starter block: real era/fip/hand/ip where fetched, neutral elsewhere."""
-    return {
-        "name":       real.get("name", "DATA UNAVAILABLE"),
-        "hand":       real.get("hand", "R"),
-        "days_rest":  4,                                    # neutral -- not fetched
-        "gs":         1,                                    # neutral, non-debut default
-        "ip":         real.get("innings_pitched", 0.0) or 0.0,
-        "era":        real.get("era", LEAGUE_AVG_ERA) if real.get("era") is not None else LEAGUE_AVG_ERA,
-        "fip":        real.get("fip", LEAGUE_AVG_FIP) if real.get("fip") is not None else LEAGUE_AVG_FIP,
-        "k_pct":      LEAGUE_AVG_K_PCT,                     # not fetched -- neutral
-        "bb_pct":     LEAGUE_AVG_BB_PCT,                    # not fetched -- neutral
-        "gb_pct":     LEAGUE_AVG_GB_PCT,                    # not fetched -- neutral
-        "hr9":        LEAGUE_AVG_HR9,                       # not fetched -- neutral
+def _starter_block(real: dict, side_prefix: str, neutral_fields: list) -> dict:
+    """
+    One team's starter block: real era/fip/hand/ip (already wired), plus real
+    k_pct/bb_pct/gb_pct/hr9/days_rest/gs if fetch_pitchers.py has joined them
+    (2026-07-05, M1 fetch-and-join slice 5 -- k_pct/bb_pct/hr9/gs come from the
+    same MLB Stats API response already fetched for era/fip, just not
+    previously extracted; gb_pct is a real direct join from
+    pitchers_season_ld_gb_fb.txt; days_rest is a real game-log scan). Neutral
+    per-field fallback otherwise -- mirrors the park/bullpen/offense pattern.
+    """
+    out = {
+        "name": real.get("name", "DATA UNAVAILABLE"),
+        "hand": real.get("hand", "R"),
+        "ip":   real.get("innings_pitched", 0.0) or 0.0,
+        "era":  real.get("era", LEAGUE_AVG_ERA) if real.get("era") is not None else LEAGUE_AVG_ERA,
+        "fip":  real.get("fip", LEAGUE_AVG_FIP) if real.get("fip") is not None else LEAGUE_AVG_FIP,
     }
+    for key, default in (
+        ("k_pct",     LEAGUE_AVG_K_PCT),
+        ("bb_pct",    LEAGUE_AVG_BB_PCT),
+        ("gb_pct",    LEAGUE_AVG_GB_PCT),
+        ("hr9",       LEAGUE_AVG_HR9),
+        ("days_rest", 4),
+        ("gs",        1),
+    ):
+        val = real.get(key)
+        if val is not None:
+            out[key] = val
+        else:
+            out[key] = default
+            neutral_fields.append(f"{side_prefix}.starter.{key}")
+    return out
 
 
 def _neutral_offense(real: dict, rs_per_game, side_prefix: str, neutral_fields: list) -> dict:
@@ -286,16 +303,13 @@ def build_fire_payload(game: dict, slate_date: str) -> dict:
     away_offense = _neutral_offense(away_team, away_rpg, "team_a", neutral_fields)
     home_offense = _neutral_offense(home_team, home_rpg, "team_b", neutral_fields)
 
-    # Still-neutral fields not yet joined by any fetch-and-join step (see
-    # docs/OPEN_ITEMS.md item 1) -- logged so the count visibly drops as each
-    # slice lands. Starter neutrality is set unconditionally by
-    # _neutral_starter() below, so listed here rather than detected.
-    neutral_fields += [
-        "team_a.starter.k_pct", "team_a.starter.bb_pct", "team_a.starter.gb_pct",
-        "team_a.starter.hr9", "team_a.starter.days_rest",
-        "team_b.starter.k_pct", "team_b.starter.bb_pct", "team_b.starter.gb_pct",
-        "team_b.starter.hr9", "team_b.starter.days_rest",
-    ]
+    # Starter rates: real k_pct/bb_pct/gb_pct/hr9/days_rest/gs if
+    # fetch_pitchers.py has joined them (2026-07-05); neutral per-field
+    # fallback otherwise. Computed before the print/return so the count and
+    # dict both reflect it, and _starter_block isn't called twice.
+    away_starter = _starter_block(ctx.get("pitcher_away", {}) or {}, "team_a", neutral_fields)
+    home_starter = _starter_block(ctx.get("pitcher_home", {}) or {}, "team_b", neutral_fields)
+
     print(f"[M1 WARN] {game.get('game_id')} -- {len(neutral_fields)} fields "
           f"neutral-defaulted (not yet fetched/joined): {neutral_fields}")
 
@@ -319,14 +333,14 @@ def build_fire_payload(game: dict, slate_date: str) -> dict:
         "team_a": {
             "label":   "away",
             "name":    (game.get("away") or {}).get("name", "DATA UNAVAILABLE"),
-            "starter": _neutral_starter(ctx.get("pitcher_away", {}) or {}),
+            "starter": away_starter,
             "offense": away_offense,
             "bullpen": away_bullpen,
         },
         "team_b": {
             "label":   "home",
             "name":    (game.get("home") or {}).get("name", "DATA UNAVAILABLE"),
-            "starter": _neutral_starter(ctx.get("pitcher_home", {}) or {}),
+            "starter": home_starter,
             "offense": home_offense,
             "bullpen": home_bullpen,
         },
