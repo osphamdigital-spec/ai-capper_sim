@@ -146,15 +146,34 @@ def get_neutral_fields(game: dict, date: str) -> tuple:
     return payload, neutral_fields
 
 
-def classify_unexpected(payload: dict, neutral_fields: list) -> list:
+# team_a/team_b (build_fire_payload's labels) -> the raw context key that
+# carries that side's ACTUAL fetched pitcher data (context.pitcher_away/home),
+# as opposed to payload["team_a"]["starter"], which already has gs defaulted
+# to 1 when neutral -- the raw context is the only place gs==0/missing (a
+# real "hasn't started this season yet" signal) survives.
+SIDE_TO_CONTEXT_PITCHER = {"team_a": "pitcher_away", "team_b": "pitcher_home"}
+
+
+def classify_unexpected(payload: dict, neutral_fields: list, context: dict) -> list:
     """
-    Split neutral_fields into expected (probable pitcher for that side
-    genuinely not posted yet -- starter.name == "DATA UNAVAILABLE", so its
-    own starter.* fields and offense.vs_hand are neutral for a legitimate
-    reason, not a fetch gap) vs unexpected (anything else still neutral --
-    a real fetch/join failure). doubleheader is never in this list at all
-    (build_fire_payload always hardcodes it, never appends it) so it needs
-    no special-casing here.
+    Split neutral_fields into expected vs unexpected (a real fetch/join
+    failure). Two expected-neutral conditions, both meaning "there is
+    genuinely little/no real data to join for this side, not a fetch bug":
+
+      1. Probable pitcher not posted yet -- starter.name == "DATA UNAVAILABLE".
+      2. Probable pitcher IS posted but has 0 or no recorded MLB starts this
+         season (context.pitcher_away/home.gs is 0 or missing, checked on the
+         RAW context -- payload["team_a"]["starter"]["gs"] already defaults
+         to 1 when neutral, so it can't be used for this check). Covers a
+         real MLB debut start and a veteran's first start back from a
+         rehab/minors stint (both verified live 2026-07-04: Brendan Beck --
+         gs=0, only relief innings so far; Hunter Greene -- no 2026 MLB stats
+         at all, rostered under a minor-league affiliate per the schedule
+         hydrate). Neither is a join bug -- there is no real starter rate
+         data to join yet for either.
+
+    doubleheader is never in neutral_fields at all (build_fire_payload always
+    hardcodes it, never appends it) so it needs no special-casing here.
     """
     unexpected = []
     for field in neutral_fields:
@@ -163,8 +182,14 @@ def classify_unexpected(payload: dict, neutral_fields: list) -> list:
         starter_name = side.get("starter", {}).get("name") if isinstance(side.get("starter"), dict) else None
         pitcher_unposted = starter_name == "DATA UNAVAILABLE"
 
+        ctx_key = SIDE_TO_CONTEXT_PITCHER.get(side_prefix)
+        raw_pitcher = (context.get(ctx_key) or {}) if ctx_key else {}
+        pitcher_no_starts_this_season = not raw_pitcher.get("gs")   # 0, None, or missing
+
         if pitcher_unposted and (".starter." in field or field.endswith("offense.vs_hand")):
             continue  # expected-neutral -- probable pitcher not posted yet
+        if pitcher_no_starts_this_season and (".starter." in field or field.endswith("offense.vs_hand")):
+            continue  # expected-neutral -- posted, but 0 real MLB starts this season
         unexpected.append(field)
     return unexpected
 
@@ -198,7 +223,7 @@ def run_readiness_gate(sport: str, date: str) -> bool:
             problems[gid] = ["build_fire_payload() raised -- see error above"]
             continue
 
-        unexpected = classify_unexpected(payload, neutral_fields)
+        unexpected = classify_unexpected(payload, neutral_fields, game.get("context") or {})
         expected_n = len(neutral_fields) - len(unexpected)
         print(f"  {gid} -- {len(neutral_fields)} neutral "
               f"({expected_n} expected-unposted, {len(unexpected)} unexpected)")

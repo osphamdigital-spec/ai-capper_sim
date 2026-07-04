@@ -166,6 +166,27 @@ weather/umpires). Two things deliberately NOT built as part of that:
     fetch_lineups.py script. Needs an owner decision: delete it, or confirm it still serves
     a standalone/manual use case worth keeping.
 
+### Readiness gate tolerates gs==0 starters -- accepted signal gap (2026-07-06)
+Diagnosed on the 2026-07-04 live dry run: 2/15 games failed the gate on Brendan Beck
+(gs=0 this season -- his only MLB innings so far were in relief) and Hunter Greene (0
+MLB stats this season at all -- rostered under a minor-league affiliate per the schedule
+hydrate, first start back from a rehab/minors stint). Neither is a fetch/join bug --
+`gb_pct` (pitchers_season_ld_gb_fb.txt) has no row for either name at all, and
+`days_rest`'s gameLog scan correctly finds no qualifying prior START. `classify_unexpected()`
+in scripts/fetch_all.py now also treats a side's starter.*/offense.vs_hand fields as
+expected-neutral when that side's REAL context.pitcher_away/home.gs is 0 or missing
+(checked on raw context, not the payload, which defaults gs to 1 when neutral) --
+smoke-tested 2026-07-06: the Beck/Greene games now pass, and an injected fake gap
+(gb_pct nulled on a real 17-start pitcher) still correctly fails the gate.
+
+Accepted tradeoff: Method 1 will fire on league-average-defaulted starter stats
+(era/fip/k_pct/bb_pct/hr9/gb_pct/days_rest all neutral) for any debut/callup/
+rehab-return starter, rather than blocking the whole slate on one game. This is a
+real per-game signal gap (that one game's pick is less informed than the rest of the
+slate), traded off deliberately so a single thin-sample starter can't halt every
+other game's real-money picks. Revisit only if this turns out to correlate with a
+specific loss pattern in shadow-mode/graded data.
+
 ## STEP 3 BLOCKER — Transport seam (historical, pre-pivot; resolved by the live-fire wiring above)
 build_prompt.py MODEL_TRANSPORT dict has all 7 entries commented out. No JIT pipeline
 can fire until a model can be called. Decision needed: native per-provider SDKs vs. a
