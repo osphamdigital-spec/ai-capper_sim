@@ -1,0 +1,258 @@
+#!/usr/bin/env python
+"""
+scripts/fetch_all.py  --  fetch orchestration (pre-slate context build)
+
+Runs every context-fetch script in the correct dependency order for one
+sport/date slate, then runs a readiness gate before handing off to
+run_lineup_watcher.py. Standalone, run once per morning before the watcher
+starts -- NOT invoked by the watcher itself (see docs/OPEN_ITEMS.md decision
+2026-07-06: most Method 1 inputs here are stable through the day; only
+probable pitchers / weather / vs_hand meaningfully drift, and that is a
+separate lighter-weight mid-day refresh, logged as a follow-up, not built
+here).
+
+Run order (dependency-derived, see docs/OPEN_ITEMS.md write-up 2026-07-06):
+    1. fetch_odds.py                 -- creates games.json (schedule + odds)
+    2. fetch_teamstats.py            -- context.team_away/home (rs_per_game, team_id)
+       fetch_pitchers.py             -- context.pitcher_away/home, game.mlb_game_pk
+    3. fetch_team_offense_splits.py  -- MUST follow both of step 2 (merges onto
+                                         team_away/home; vs_hand needs pitcher hand)
+    4. fetch_park_factors.py         -- independent, any time after step 1
+       fetch_bullpen.py              -- independent, any time after step 1
+       fetch_weather.py              -- independent, any time after step 1
+       fetch_umpires.py              -- needs fetch_pitchers' mlb_game_pk (step 2)
+
+fetch_lineups.py is intentionally NOT run here -- run_lineup_watcher.py already
+polls the MLB API and writes context.lineups itself (see OPEN_ITEMS.md: the
+standalone script looks orphaned/superseded, flagged for a separate cleanup
+decision, not touched by this orchestrator).
+
+fetch_closing_odds.py is intentionally NOT run here -- it fires post-first-
+pitch, after a pick is logged, not part of pre-slate context assembly.
+
+One script failing does NOT abort the chain -- logged and the chain continues;
+the affected fields simply stay neutral (each fetch script already fails safe
+per-field, never crashing games.json). The readiness gate below is what turns
+"some fields neutral" into a loud, decision-worthy signal before the watcher
+runs on the slate.
+
+Readiness gate: reuses run_method1_local.build_fire_payload()'s existing
+"[M1 WARN] ... N fields neutral-defaulted" mechanism UNCHANGED (no second
+counter) -- captures its stdout per game, parses the printed neutral_fields
+list back out, and fails loud if any game has neutral fields beyond the
+expected set (doubleheader -- never tracked in the list at all -- and any
+starter/vs_hand field for a side whose probable pitcher genuinely has not
+been posted yet, i.e. starter.name == "DATA UNAVAILABLE").
+
+Usage:
+    py -3.12 scripts/fetch_all.py --sport mlb --date 2026-07-06
+"""
+
+import argparse
+import ast
+import io
+import json
+import re
+import subprocess
+import sys
+from contextlib import redirect_stdout
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).parent.parent
+SCRIPTS_DIR  = Path(__file__).parent
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+from run_method1_local import build_fire_payload   # reused, not rebuilt
+
+# ---------------------------------------------------------------------------
+# Fetch chain -- (script name, extra CLI args as a template using {sport}/{date})
+#
+# --sport is passed only to scripts whose argparse actually declares it.
+# fetch_pitchers.py / fetch_weather.py / fetch_umpires.py have no --sport flag
+# today (hardcoded to the mlb path internally) -- pre-existing, not this
+# script's problem to fix; flagged in OPEN_ITEMS.md, not silently worked
+# around here.
+# ---------------------------------------------------------------------------
+STEPS = [
+    ("fetch_odds.py",                 ["--sport", "{sport}", "--date", "{date}"]),
+    ("fetch_teamstats.py",            ["--sport", "{sport}", "--date", "{date}"]),
+    ("fetch_pitchers.py",             ["--date", "{date}"]),
+    ("fetch_team_offense_splits.py",  ["--sport", "{sport}", "--date", "{date}"]),
+    ("fetch_park_factors.py",         ["--sport", "{sport}", "--date", "{date}"]),
+    ("fetch_bullpen.py",              ["--sport", "{sport}", "--date", "{date}"]),
+    ("fetch_weather.py",              ["--date", "{date}"]),
+    ("fetch_umpires.py",              ["--date", "{date}"]),
+]
+
+
+def run_step(script_name: str, args_template: list, sport: str, date: str) -> bool:
+    """
+    Run one fetch script as a subprocess with the SAME sport/date threaded
+    through explicitly (never let a sub-script fall back to its own "today"
+    default). Returns True on exit code 0, False otherwise -- never raises,
+    so one script's failure can never abort the chain.
+    """
+    script_path = SCRIPTS_DIR / script_name
+    args = [a.format(sport=sport, date=date) for a in args_template]
+    cmd = [sys.executable, str(script_path)] + args
+
+    print(f"\n{'-'*60}")
+    print(f"[FETCH ALL] running {script_name} {' '.join(args)}")
+    print(f"{'-'*60}")
+
+    try:
+        result = subprocess.run(cmd, cwd=str(PROJECT_ROOT))
+    except Exception as exc:
+        print(f"[FETCH ALL] FAILED to launch {script_name} -- {exc}")
+        return False
+
+    if result.returncode != 0:
+        print(f"[FETCH ALL] {script_name} exited {result.returncode} -- "
+              f"continuing chain, affected fields stay neutral")
+        return False
+
+    print(f"[FETCH ALL] {script_name} OK")
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Readiness gate -- reuses build_fire_payload()'s existing [M1 WARN] print,
+# never a second neutral-field counter.
+# ---------------------------------------------------------------------------
+
+NEUTRAL_LINE_RE = re.compile(
+    r"\[M1 WARN\] \S+ -- \d+ fields neutral-defaulted \(not yet fetched/joined\): (\[.*\])"
+)
+
+
+def get_neutral_fields(game: dict, date: str) -> tuple:
+    """
+    Call build_fire_payload() for one game, capturing its stdout to recover
+    the neutral_fields list it already prints -- no change to
+    run_method1_local.py, no second counter. Returns (payload, neutral_fields)
+    or (None, None) if the game can't even build a payload (e.g. rs_per_game
+    missing -- fetch_teamstats never ran/joined for this game at all).
+    """
+    buf = io.StringIO()
+    try:
+        with redirect_stdout(buf):
+            payload = build_fire_payload(game, date)
+    except Exception as exc:
+        print(f"[FETCH ALL] {game.get('game_id')} -- build_fire_payload failed: {exc}")
+        return None, None
+
+    m = NEUTRAL_LINE_RE.search(buf.getvalue())
+    neutral_fields = ast.literal_eval(m.group(1)) if m else []
+    return payload, neutral_fields
+
+
+def classify_unexpected(payload: dict, neutral_fields: list) -> list:
+    """
+    Split neutral_fields into expected (probable pitcher for that side
+    genuinely not posted yet -- starter.name == "DATA UNAVAILABLE", so its
+    own starter.* fields and offense.vs_hand are neutral for a legitimate
+    reason, not a fetch gap) vs unexpected (anything else still neutral --
+    a real fetch/join failure). doubleheader is never in this list at all
+    (build_fire_payload always hardcodes it, never appends it) so it needs
+    no special-casing here.
+    """
+    unexpected = []
+    for field in neutral_fields:
+        side_prefix = field.split(".", 1)[0]          # "team_a" / "team_b" / "park" / "weather"
+        side = payload.get(side_prefix, {}) if isinstance(payload.get(side_prefix), dict) else {}
+        starter_name = side.get("starter", {}).get("name") if isinstance(side.get("starter"), dict) else None
+        pitcher_unposted = starter_name == "DATA UNAVAILABLE"
+
+        if pitcher_unposted and (".starter." in field or field.endswith("offense.vs_hand")):
+            continue  # expected-neutral -- probable pitcher not posted yet
+        unexpected.append(field)
+    return unexpected
+
+
+def run_readiness_gate(sport: str, date: str) -> bool:
+    """
+    Run build_fire_payload() for every game in games.json and print a loud
+    banner if any game has unexpected neutral fields. Returns True if the
+    slate is ready (no unexpected neutral fields on any game), False otherwise.
+    """
+    games_path = PROJECT_ROOT / "data" / sport / date / "games.json"
+    if not games_path.exists():
+        print(f"\n[FETCH ORCHESTRATION] SLATE NOT READY -- {games_path} does not exist "
+              f"(fetch_odds.py must have failed above)")
+        return False
+
+    games = json.loads(games_path.read_text(encoding="utf-8"))
+    if not games:
+        print(f"\n[FETCH ORCHESTRATION] SLATE NOT READY -- {games_path} has 0 games")
+        return False
+
+    print(f"\n{'='*60}")
+    print(f"  READINESS GATE  --  {sport}  {date}  ({len(games)} games)")
+    print(f"{'='*60}")
+
+    problems = {}   # game_id -> unexpected neutral fields
+    for game in games:
+        gid = game.get("game_id", "?")
+        payload, neutral_fields = get_neutral_fields(game, date)
+        if payload is None:
+            problems[gid] = ["build_fire_payload() raised -- see error above"]
+            continue
+
+        unexpected = classify_unexpected(payload, neutral_fields)
+        expected_n = len(neutral_fields) - len(unexpected)
+        print(f"  {gid} -- {len(neutral_fields)} neutral "
+              f"({expected_n} expected-unposted, {len(unexpected)} unexpected)")
+        if unexpected:
+            problems[gid] = unexpected
+
+    print(f"{'='*60}")
+
+    if problems:
+        print(f"\n[FETCH ORCHESTRATION] SLATE NOT READY -- {len(problems)}/{len(games)} "
+              f"game(s) have unexpected neutral fields (real fetch/join gaps, not just "
+              f"unposted probable pitchers):")
+        for gid, fields in problems.items():
+            print(f"    {gid}: {fields}")
+        return False
+
+    print(f"\n[FETCH ORCHESTRATION] SLATE READY -- all {len(games)} game(s) have only "
+          f"expected-neutral fields (or none)")
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Run the full pre-slate fetch chain, then a readiness gate."
+    )
+    parser.add_argument("--sport", default="mlb", help="Sport code (default: mlb)")
+    parser.add_argument("--date", required=True, help="Slate date YYYY-MM-DD (US Eastern). Required.")
+    args = parser.parse_args()
+
+    print(f"\n{'='*60}")
+    print(f"  FETCH ALL  --  {args.sport}  {args.date}")
+    print(f"{'='*60}")
+
+    results = {}
+    for script_name, args_template in STEPS:
+        results[script_name] = run_step(script_name, args_template, args.sport, args.date)
+
+    print(f"\n{'='*60}")
+    print(f"  FETCH CHAIN SUMMARY")
+    print(f"{'='*60}")
+    for script_name, ok in results.items():
+        print(f"  {'OK  ' if ok else 'FAIL'}  {script_name}")
+    n_fail = sum(1 for ok in results.values() if not ok)
+    if n_fail:
+        print(f"\n  {n_fail} script(s) failed -- affected fields stay neutral, "
+              f"continuing to readiness gate")
+
+    ready = run_readiness_gate(args.sport, args.date)
+    sys.exit(0 if ready else 1)
+
+
+if __name__ == "__main__":
+    main()

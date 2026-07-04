@@ -148,6 +148,24 @@ glm's Method 2 leg fails cleanly per game (caught, logged, never crashes the
 cluster). glm's Method 1 leg is unaffected — it has a Section 8 doc and runs
 locally like the other 6, no API needed.
 
+## Fetch orchestration follow-ups (2026-07-06 -- logged when scripts/fetch_all.py was built)
+`scripts/fetch_all.py` runs the pre-slate fetch chain once, standalone, before the watcher
+starts (fetch_odds -> teamstats/pitchers -> team_offense_splits -> park_factors/bullpen/
+weather/umpires). Two things deliberately NOT built as part of that:
+
+  - **Mid-day refresh.** Most fields it populates are stable through the day, but probable
+    pitchers and weather forecasts can change (scratches, updated forecast). A lighter
+    refresh -- re-run fetch_pitchers.py -> fetch_weather.py shortly before each cluster
+    fires, and re-run fetch_team_offense_splits.py only if the probable pitcher actually
+    changed (it needs the opposing starter's hand for vs_hand) -- would keep those two
+    signals current without re-running the full chain. Not built; author only if drift is
+    observed to matter in practice.
+  - **fetch_lineups.py looks orphaned.** run_lineup_watcher.py has its own inline
+    fetch_confirmed_lineups()/update_lineups_in_games() that already polls the MLB API and
+    writes context.lineups directly -- nothing currently calls the standalone
+    fetch_lineups.py script. Needs an owner decision: delete it, or confirm it still serves
+    a standalone/manual use case worth keeping.
+
 ## STEP 3 BLOCKER — Transport seam (historical, pre-pivot; resolved by the live-fire wiring above)
 build_prompt.py MODEL_TRANSPORT dict has all 7 entries commented out. No JIT pipeline
 can fire until a model can be called. Decision needed: native per-provider SDKs vs. a
