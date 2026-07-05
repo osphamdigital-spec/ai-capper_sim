@@ -42,7 +42,7 @@ from pathlib import Path
 from tz_util import ET
 
 sys.path.insert(0, str(Path(__file__).parent))
-from config import assert_no_leakage   # shared leakage check, reused not duplicated
+from config import assert_no_leakage, innings_str_to_decimal   # shared, not duplicated
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -80,20 +80,6 @@ def today_et() -> str:
 def now_utc() -> str:
     """Return current UTC time as an ISO 8601 string."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def innings_str_to_decimal(s: str) -> float:
-    """
-    Convert MLB's innings-pitched notation ("2.1" = 2 innings + 1 out = 2.333)
-    to real decimal innings. The fractional part is OUTS (0, 1, or 2), not
-    tenths -- ".1" = 1/3 inning, ".2" = 2/3 inning, never ".3"+.
-    """
-    if not s:
-        return 0.0
-    whole_str, _, frac_str = s.partition(".")
-    whole = int(whole_str) if whole_str else 0
-    outs = int(frac_str) if frac_str else 0
-    return whole + outs / 3.0
 
 
 def api_get(url: str, params: dict = None) -> dict | None:

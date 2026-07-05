@@ -120,6 +120,31 @@ def assert_no_leakage(records: list, stats_through_date: str, date_key: str = "d
             )
 
 # ---------------------------------------------------------------------------
+# MLB innings-pitched notation -- shared, not duplicated per fetch/join script
+# ---------------------------------------------------------------------------
+
+def innings_str_to_decimal(s: str) -> float:
+    """
+    Convert MLB's innings-pitched notation ("2.1" = 2 innings + 1 out = 2.333)
+    to real decimal innings. The fractional part is OUTS (0, 1, or 2), not
+    tenths -- ".1" = 1/3 inning, ".2" = 2/3 inning, never ".3"+.
+
+    Moved here from fetch_bullpen.py (2026-07-05) so run_method1_local.py can
+    reuse it for context.pitcher_away/home.innings_pitched -- that field comes
+    back from the MLB Stats API as this same notation as a string (e.g.
+    "102.2"), and was previously passed straight into starter.ip uncast,
+    which crashed any Method 1 doc doing arithmetic on it (chatgpt's
+    starter_share) and would have been numerically wrong even with a naive
+    float() cast (102.2 decimal != 102.667 true innings).
+    """
+    if not s:
+        return 0.0
+    whole_str, _, frac_str = s.partition(".")
+    whole = int(whole_str) if whole_str else 0
+    outs = int(frac_str) if frac_str else 0
+    return whole + outs / 3.0
+
+# ---------------------------------------------------------------------------
 # LLM API / model dispatch settings  (source of truth: docs/api_model_settings.json)
 # ---------------------------------------------------------------------------
 # The per-model endpoint, model_id, api-key env var and token budget live in

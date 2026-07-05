@@ -55,7 +55,7 @@ from run_picks import (                                   # noqa: E402
     mark_processed, mark_failed, load_processed, now_utc_iso,
 )
 
-from config import MODEL_ROSTER                            # 7-model roster, never hardcoded
+from config import MODEL_ROSTER, innings_str_to_decimal    # 7-model roster, never hardcoded
 
 METHODS_DIR = PROJECT_ROOT / "docs" / "methods"
 
@@ -127,10 +127,19 @@ def _starter_block(real: dict, side_prefix: str, neutral_fields: list) -> dict:
     pitchers_season_ld_gb_fb.txt; days_rest is a real game-log scan). Neutral
     per-field fallback otherwise -- mirrors the park/bullpen/offense pattern.
     """
+    # innings_pitched comes back from the MLB Stats API as MLB's own notation
+    # string (e.g. "102.2" = 102 and 2 outs = 102.667 innings, NOT 102.2
+    # decimal) -- innings_str_to_decimal() converts it correctly. A bare
+    # float()/naive numeric default won't parse this string shape; passing it
+    # through uncast crashed any doc doing arithmetic on starter.ip (chatgpt's
+    # starter_share, diagnosed 2026-07-05 in the real end-to-end smoke test).
+    raw_ip = real.get("innings_pitched")
+    ip = innings_str_to_decimal(raw_ip) if isinstance(raw_ip, str) else (raw_ip or 0.0)
+
     out = {
         "name": real.get("name", "DATA UNAVAILABLE"),
         "hand": real.get("hand", "R"),
-        "ip":   real.get("innings_pitched", 0.0) or 0.0,
+        "ip":   ip,
         "era":  real.get("era", LEAGUE_AVG_ERA) if real.get("era") is not None else LEAGUE_AVG_ERA,
         "fip":  real.get("fip", LEAGUE_AVG_FIP) if real.get("fip") is not None else LEAGUE_AVG_FIP,
     }
