@@ -89,6 +89,14 @@ TOTAL_BAND       = 1.0    # max |mean_total1 - mean_total2| (runs) to call total
 TOTAL_SD_CEILING = 2.5    # totals leg only: either predictor's total_sd above this -> auto PASS
 
 # ---------------------------------------------------------------------------
+# Method 2 Option A dispatch concurrency (run_lineup_watcher.fire_cluster)
+# ---------------------------------------------------------------------------
+
+M2_MAX_CONCURRENCY = 8   # bounds simultaneous in-flight Option A API calls
+                         # across the whole cluster; raise for faster slates,
+                         # lower if a provider rate-limits
+
+# ---------------------------------------------------------------------------
 # Leakage safety (docs/INPUT_CONTRACT.md's mandatory hard-fail rule)
 #
 # Every M1 fetch-and-join step that pulls DATED, per-game records (bullpen

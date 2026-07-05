@@ -35,6 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -56,6 +57,7 @@ from run_picks import (
     validate_contract, layer_b_math, build_pick, read_best_odds,
     dispatch_model, extract_scenario_json,
 )
+from config import M2_MAX_CONCURRENCY   # tunable, never hardcoded -- see config.py
 from author_method2 import FENCE_RE   # reused, not rebuilt -- same fence regex as authoring
 from consensus import build_consensus_record   # layer 3 -- standalone, never fed back into M1/M2
 
@@ -421,24 +423,34 @@ def load_method2_local_fn(model: str, scratch_dir: Path):
         tmp_path.unlink(missing_ok=True)
 
 
-def run_m2(game: dict, model: str, sport: str, date: str,
-          prompt_result: dict, m2_scratch: Path, mock_api: bool) -> None:
+def _dispatch_m2_option_a(model: str, prompt_result: dict) -> str:
     """
-    Method 2 for one game x model: Option A fires the live API (or a canned
-    mock response, money-safe); Option B execs the model's own code locally via
-    its input adapter. Both paths funnel through the SAME Layer B path
-    (validate_contract -> layer_b_math -> build_pick) as Method 1 -- never
-    apply_method2.
+    THE ONLY piece of Method 2 that ever runs inside a worker thread (see
+    fire_cluster's concurrent Option A dispatch, below). Just the blocking
+    HTTP call -- no file I/O, no ledger, no Layer B, nothing that touches
+    shared/on-disk state. Returns raw_text, or lets its exception propagate
+    to the caller's Future (future.result() re-raises it on the main thread).
 
-    prompt_result is the dict build_prompt() already returned for this game x
-    model in the caller (fire_cluster) -- reused so the (system, user) prompt
-    is assembled exactly once, not rebuilt here.
+    Threads are correct here (not multiprocessing) because dispatch_model()
+    is I/O-bound: it blocks on a slow HTTP call, not CPU work.
+    """
+    return dispatch_model(model, prompt_result["system"], prompt_result["user"])
 
-    Writes (UTF-8, atomic):
-        daily/{sport}/{date}/{game_id}/{model}_m2_raw.txt
-        daily/{sport}/{date}/{game_id}/{model}_m2_pick.json
 
-    Raises on failure -- caller wraps this in its own try/except.
+def _m2_get_raw_and_obj(game: dict, model: str, date: str,
+                        prompt_result: dict, m2_scratch: Path,
+                        mock_api: bool) -> tuple[str, dict]:
+    """
+    Produce (raw_text, obj) for one game x model -- Option B via local exec,
+    Option A via mock or (serial-path only) a direct, blocking API dispatch.
+    No Layer B, no file writes, no ledger -- see _m2_finish for that.
+
+    Only called directly by run_m2 (the serial path: Option B, glm/unsupported,
+    mock Option A, or a prompt-failed Option A that must fail immediately).
+    A REAL Option A dispatch from fire_cluster's concurrent path instead calls
+    _dispatch_m2_option_a() in a worker thread and reaches this function's
+    obj = extract_scenario_json(raw_text) step separately, on the main thread,
+    once the future resolves -- see fire_cluster.
     """
     gid = game["game_id"]
 
@@ -454,7 +466,7 @@ def run_m2(game: dict, model: str, sport: str, date: str,
         if mock_api:
             raw_text = _mock_m2_response(gid)
         else:
-            raw_text = dispatch_model(model, prompt_result["system"], prompt_result["user"])
+            raw_text = _dispatch_m2_option_a(model, prompt_result)
         obj = extract_scenario_json(raw_text)
     else:
         # Not in EITHER set -- e.g. glm (no api_model_settings.json entry, no
@@ -464,6 +476,24 @@ def run_m2(game: dict, model: str, sport: str, date: str,
             f"'{model}' is not in the Method 2 roster (neither Option A nor "
             f"Option B) -- no API entry and/or no predictor doc"
         )
+    return raw_text, obj
+
+
+def _m2_finish(game: dict, model: str, sport: str, date: str,
+              raw_text: str, obj: dict, mock_api: bool) -> None:
+    """
+    Everything after raw_text/obj already exist: Layer B (validate_contract ->
+    layer_b_math -> build_pick) and the two file writes. MAIN THREAD ONLY --
+    _fired.json/ledger and these per-game files are not written to be
+    thread-safe, so nothing in this function may run inside a worker thread.
+
+    Writes (UTF-8, atomic):
+        daily/{sport}/{date}/{game_id}/{model}_m2_raw.txt
+        daily/{sport}/{date}/{game_id}/{model}_m2_pick.json
+
+    Raises on failure -- caller wraps this in its own try/except.
+    """
+    gid = game["game_id"]
 
     scenarios, warnings = validate_contract(obj, gid)
     for w in warnings:
@@ -481,6 +511,29 @@ def run_m2(game: dict, model: str, sport: str, date: str,
     exec_kind = "LOCAL" if model in M2_OPTION_B_MODELS else ("MOCK" if mock_api else "API")
     print(f"  [M2 OK {exec_kind:5s}] {model} {gid} -- model_p={pick['model_p']:.4f} "
           f"mean_total={pick['mean_total']:.3f} ml_units={pick['ml_units']}")
+
+
+def run_m2(game: dict, model: str, sport: str, date: str,
+          prompt_result: dict, m2_scratch: Path, mock_api: bool) -> None:
+    """
+    SERIAL Method 2 path for one game x model -- Option B local exec, mock
+    Option A, glm/unsupported (fails inside _m2_get_raw_and_obj), or a
+    prompt-failed Option A (caller raises before ever reaching this function).
+    Just _m2_get_raw_and_obj() -> _m2_finish() back to back, single-threaded.
+
+    A REAL (non-mock) Option A dispatch does NOT go through this function from
+    fire_cluster's concurrent path -- see _dispatch_m2_option_a() (threaded)
+    and _m2_finish() (main-thread continuation), called separately there so
+    only the blocking HTTP call itself runs off the main thread.
+
+    prompt_result is the dict build_prompt() already returned for this game x
+    model in the caller (fire_cluster) -- reused so the (system, user) prompt
+    is assembled exactly once, not rebuilt here.
+
+    Raises on failure -- caller wraps this in its own try/except.
+    """
+    raw_text, obj = _m2_get_raw_and_obj(game, model, date, prompt_result, m2_scratch, mock_api)
+    _m2_finish(game, model, sport, date, raw_text, obj, mock_api)
 
 
 def _mock_m2_response(game_id: str) -> str:
@@ -659,6 +712,36 @@ def fire_cluster(cluster: list, sport: str, date: str,
 
     game_ids_fired = []
 
+    # Pending REAL Option A dispatches for this whole cluster (across every
+    # game in it) -- (future -> (game, model, tag)). Populated during the Pass
+    # 1 loop below, drained in Pass 2 after the loop. Never populated at all
+    # when mock_api=True (mock responses stay on the fully serial run_m2 path,
+    # same as today -- no real network call to parallelize, no point wrapping
+    # it in a Future).
+    pending_m2: dict = {}
+
+    # Pre-scan (ledger-only, cheap) so the pool is sized to what this cluster
+    # will actually submit -- never more than M2_MAX_CONCURRENCY, never idle
+    # workers for a small cluster. A prompt that later fails for one of these
+    # pairs just means that one slot finishes instantly (falls back to the
+    # immediate-failure path inside the Pass 1 loop, never reaches the pool) --
+    # a harmless slight over-count, not an under-count.
+    n_option_a_pending = 0
+    if not dry_run and not mock_api:
+        for game in cluster:
+            gid = game["game_id"]
+            for model in roster:
+                if (model in M2_OPTION_A_MODELS
+                        and not game_model_done(ledger, gid, model)
+                        and stage_status(ledger, gid, model, "m2") is None):
+                    n_option_a_pending += 1
+    pool_size = min(M2_MAX_CONCURRENCY, n_option_a_pending) if n_option_a_pending else 0
+    executor = ThreadPoolExecutor(max_workers=pool_size) if pool_size else None
+
+    # Pass 1: build_prompt + m1 (serial, per game x model, unchanged order).
+    # m2: Option B/glm/mock/prompt-failed run serially + consensus immediately
+    # (unchanged); a REAL Option A dispatch is submitted to the shared pool
+    # instead, and its consensus is deferred to Pass 2 below.
     for game in cluster:
         gid     = game["game_id"]
         away    = game["away"]["abbr"]
@@ -715,6 +798,23 @@ def fire_cluster(cluster: list, sport: str, date: str,
                     mark_stage(ledger_path, ledger, gid, model, "m1", "failed")
 
             # --- m2: Method 2 execution (independent of m1 above) -----------
+            # A REAL (non-mock) Option A dispatch with a valid prompt is
+            # submitted to the shared pool and its consensus deferred to Pass
+            # 2 below -- everything else (Option B, glm/unsupported, mock
+            # Option A, or a prompt-failed Option A) runs the existing serial
+            # m2 + consensus inline, unchanged.
+            defer_to_pool = (
+                executor is not None
+                and model in M2_OPTION_A_MODELS
+                and result is not None
+                and stage_status(ledger, gid, model, "m2") is None
+            )
+
+            if defer_to_pool:
+                future = executor.submit(_dispatch_m2_option_a, model, result)
+                pending_m2[future] = (game, model, tag)
+                continue   # consensus for this pair runs in Pass 2, not here
+
             if stage_status(ledger, gid, model, "m2") is not None:
                 print(f"  [SKIP]     m2 {model} {gid} -- already resolved "
                       f"({stage_status(ledger, gid, model, 'm2')})")
@@ -748,6 +848,38 @@ def fire_cluster(cluster: list, sport: str, date: str,
                     mark_stage(ledger_path, ledger, gid, model, "consensus", "failed")
 
         game_ids_fired.append(gid)
+
+    # Pass 2: drain the shared pool as each Option A dispatch completes, main
+    # thread only. Each future is processed inside its own try/except so one
+    # model's exception can never affect another's -- same fault-isolation
+    # discipline as the serial m2/consensus blocks in Pass 1. Order here is
+    # completion order, not submission order -- fine, since every pair's m1
+    # already finished in Pass 1 and nothing here depends on cross-pair order.
+    if executor is not None:
+        for future in as_completed(pending_m2):
+            game, model, tag = pending_m2[future]
+            gid = game["game_id"]
+
+            try:
+                raw_text = future.result()          # re-raises the worker's exception, if any
+                obj = extract_scenario_json(raw_text)
+                _m2_finish(game, model, sport, date, raw_text, obj, mock_api)
+                mark_stage(ledger_path, ledger, gid, model, "m2", "ok")
+            except Exception as e:
+                print(f"  [M2 ERROR] {tag}")
+                print(f"    {e}")
+                traceback.print_exc()
+                mark_stage(ledger_path, ledger, gid, model, "m2", "failed")
+
+            try:
+                run_consensus(game, model, sport, date)
+                mark_stage(ledger_path, ledger, gid, model, "consensus", "ok")
+            except Exception as e:
+                print(f"  [CONSENSUS ERROR] {tag}")
+                print(f"    {e}")
+                traceback.print_exc()
+                mark_stage(ledger_path, ledger, gid, model, "consensus", "failed")
+        executor.shutdown(wait=True)
 
     # Mark the whole cluster as fired (even in dry-run, so re-runs are idempotent)
     if not dry_run:
