@@ -1,5 +1,42 @@
 # OPEN ITEMS
 
+## Real end-to-end smoke test (2026-07-04/05) — first full watcher run with live M2 API
+scripts/run_lineup_watcher.py run unattended, real slate (PIT@WAS), full 7-model roster,
+real Option A API dispatch (kimi/chatgpt/opus/deepseek, no --mock-m2-api), from lineup-poll
+through WATCHER COMPLETE. Confirmed working end to end for the first time: fetch_all ->
+lineup poll/confirm -> T-60 fire -> M1 local (7/7) + M2 (4 real API + 2 local Option B +
+1 legible glm failure) -> consensus (7/7) -> unified ledger, clean exit, zero unhandled
+crashes at the watcher level. Every real API response validated with ZERO NORMALIZE/WARN
+lines. Follow-ups surfaced, not fixed:
+
+  - **Serial Option A latency.** 4 real API calls ran one after another inside a single
+    fire_cluster() call (kimi/chatgpt/opus/deepseek) — practical for a 1-game smoke test,
+    not for a real multi-game slate. Needs parallel dispatch (threading/asyncio around
+    dispatch_model() for the 4 Option A models) before this is usable on a real night's
+    slate. Not built.
+  - **Watch for near-degenerate model_p.** deepseek's M2 response this run scored
+    model_p=0.9948 (all-but-one-scenario team_a win) — not fully 1.0 like an earlier
+    isolated smoke test, but still extreme. Keep watching real M2 responses for a pattern
+    of near-certain win probabilities; if it recurs across multiple real games it may
+    indicate a prompt/doc calibration issue worth a dedicated look, not a one-off.
+  - **chatgpt Method 1 crash — real bug, reproduced independently.**
+    `TypeError: unsupported operand type(s) for /: 'str' and 'int'` inside chatgpt's
+    Section 8 `starter_share` function. Root cause: `context.pitcher_away/home.innings_pitched`
+    comes back from the MLB Stats API as a STRING (e.g. `"102.2"`), and
+    `run_method1_local._starter_block()` passes it straight into `starter.ip` with no cast
+    to float (`"ip": real.get("innings_pitched", 0.0) or 0.0` — a truthy non-empty string
+    passes straight through unmodified). chatgpt's doc is the only one of the 7 that does
+    direct arithmetic on `starter.ip`, so it's the only one that crashes on it; the other 6
+    never touch it numerically. Caught cleanly (chatgpt's `m1` marked `failed` in the
+    ledger, `m2`/`consensus` still ran independently — fault isolation worked as designed).
+    Compounding note for the fix: MLB's innings notation (`"70.2"` = 70⅔ innings) is not
+    valid decimal to begin with — a naive `float()` cast would silently produce a wrong
+    value (70.2 instead of ~70.667) — the real fix needs a proper innings-string parser in
+    `_starter_block()`, not just a type cast. Not fixed here.
+  - **qwen M2 non-independence reproduced live** (already tracked as item 3 below): M1 and
+    M2 again produced byte-identical model_p=0.6818 / mean_total=9.266 on this real game,
+    confirming the earlier 3-fixture finding still holds under a real live fire.
+
 ## LIVE-FIRE WIRING (two-predictor pivot, current as of 2026-07-02) — start here
 
 ### 1. M1 DATA GAP (2026-07-05: all fields now REAL — see caveats before declaring done)
