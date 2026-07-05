@@ -97,6 +97,19 @@ M2_MAX_CONCURRENCY = 8   # bounds simultaneous in-flight Option A API calls
                          # lower if a provider rate-limits
 
 # ---------------------------------------------------------------------------
+# Method 2 Option A dispatch retry (run_picks.dispatch_model)
+# ---------------------------------------------------------------------------
+
+M2_RETRY_ATTEMPTS = 3    # total attempts per dispatch call, including the
+                         # first (i.e. up to 2 retries) -- transient failures
+                         # only (network/timeout/429/5xx); permanent errors
+                         # (401/403/400, our own config ValueErrors) never
+                         # consume a retry, they fail on the first attempt
+M2_RETRY_BASE_SEC = 2.0  # exponential backoff base between retries (+ small
+                         # random jitter): ~2s after attempt 1, ~4s after
+                         # attempt 2 -- raise if a provider needs longer cooldowns
+
+# ---------------------------------------------------------------------------
 # Leakage safety (docs/INPUT_CONTRACT.md's mandatory hard-fail rule)
 #
 # Every M1 fetch-and-join step that pulls DATED, per-game records (bullpen

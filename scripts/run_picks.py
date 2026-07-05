@@ -37,6 +37,7 @@ import argparse
 import importlib.util
 import json
 import math
+import random
 import re
 import sys
 import time
@@ -54,7 +55,9 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 # Per-model API/model dispatch config (endpoint, model_id, api-key env, tokens)
 # is read from docs/api_model_settings.json via this loader -- not hardcoded here.
-from config import get_model_dispatch  # noqa: E402
+from config import (                                                # noqa: E402
+    get_model_dispatch, M2_RETRY_ATTEMPTS, M2_RETRY_BASE_SEC,
+)
 
 try:
     from dotenv import load_dotenv
@@ -320,9 +323,69 @@ def _call_kimi_su(system, user, model_id, base_url, api_key_env, max_tokens,
     return text
 
 
+def _is_transient_dispatch_error(exc: Exception) -> bool:
+    """
+    Classify one dispatch attempt's exception as transient (worth retrying)
+    or permanent (fail fast, unchanged from pre-retry behavior). Duck-typed
+    against the openai/anthropic SDK exception shapes -- both expose
+    .status_code on their APIStatusError hierarchy -- so this works
+    uniformly across all four Option A providers without importing either
+    SDK at module load time (they're already imported lazily inside the
+    _call_* functions, per-call).
+
+    Transient: HTTP 429 (rate limit), HTTP 5xx, connection/timeout errors.
+    Permanent (never retried): HTTP 400/401/403, and anything without a
+    recognizable transient shape -- including our own ValueErrors (missing
+    env var, malformed prompt file, empty response, glm-not-configured) and
+    the "grok removed" style config errors. These won't resolve on retry, so
+    retrying would just waste 2 more slow attempts on the same legible error.
+    """
+    status = getattr(exc, "status_code", None)
+    if status is not None:
+        if status == 429 or 500 <= status < 600:
+            return True
+        if status in (400, 401, 403):
+            return False
+    cls_name = type(exc).__name__
+    if "Timeout" in cls_name or "Connection" in cls_name:
+        return True
+    return False
+
+
 def dispatch_model(model: str, system: str, user: str) -> str:
     """
-    Route to the correct API by model name. Returns the raw response text.
+    Retrying entry point for Method 2 Option A dispatch. Calls
+    _dispatch_model_attempt() up to config.M2_RETRY_ATTEMPTS total times,
+    retrying only on transient failures (see _is_transient_dispatch_error)
+    with exponential backoff + jitter (config.M2_RETRY_BASE_SEC) between
+    attempts. A permanent error, or the final attempt of a transient one,
+    re-raises immediately -- same legible error as before this diff.
+
+    Called from inside a worker thread when dispatched via fire_cluster's
+    Option A thread pool (scripts/run_lineup_watcher.py's
+    _dispatch_m2_option_a) -- the whole retry loop runs inside that one
+    worker, so each game x model pair retries independently; no change is
+    needed in the pool/fire_cluster code for this.
+    """
+    for attempt in range(1, M2_RETRY_ATTEMPTS + 1):
+        try:
+            return _dispatch_model_attempt(model, system, user)
+        except Exception as exc:
+            is_last = attempt == M2_RETRY_ATTEMPTS
+            if not _is_transient_dispatch_error(exc) or is_last:
+                raise
+            wait = M2_RETRY_BASE_SEC * (2 ** (attempt - 1)) + random.uniform(0, 0.5)
+            print(f"  [M2 RETRY] {model} -- attempt {attempt}/{M2_RETRY_ATTEMPTS} "
+                  f"failed ({type(exc).__name__}: {exc}) -- retrying in {wait:.1f}s")
+            time.sleep(wait)
+
+
+def _dispatch_model_attempt(model: str, system: str, user: str) -> str:
+    """
+    ONE dispatch attempt -- route to the correct API by model name and
+    return the raw response text, or raise. Called by dispatch_model()'s
+    retry loop above; never call this directly from outside this module
+    (dispatch_model() is the retrying public entry point).
 
     Endpoint / model_id / api-key env / token budget are read from
     docs/api_model_settings.json via config.get_model_dispatch() -- no values
