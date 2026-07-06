@@ -25,6 +25,53 @@ multi-game, unattended full-slate run. Analyzed with new `scripts/analyze_shadow
     worth checking that game's inputs for a data quirk next time it recurs. Non-independence
     remains isolated to qwen -- no other model showed identical M1/M2 on this slate.
 
+### Grading (2026-07-06) -- three-track grade of the 2026-07-05 shadow slate
+`scripts/grade_picks.py` cannot grade this run -- it reads the pre-pivot v3 flat
+`picks/{sport}/{date}/picks.json` (one row per model), which was never written under the
+JIT layout (`picks/mlb/` has no picks.json for this date). New `scripts/grade_shadow_run.py`
+(read-only) reads the actual JIT per-game-per-model files directly (`{model}_m1_pick.json`,
+`{model}_m2_pick.json`, `{model}_consensus.json` under `daily/mlb/2026-07-05/{game_id}/`) and
+reuses grade_picks.py's leg-grading math (grade_ml_leg/grade_totals_leg/fetch_finals)
+unchanged -- no money-path grading logic was reimplemented, only re-driven against a
+different file layout. **Correctness spot-check (2026-07-06):** 6 real independent-model
+consensus stakes were hand-verified against the same MLB Stats API finals the grader uses
+(DET@TEX kimi ML 3u, MIN@NYY chatgpt ML 1u, PHI@KC kimi ML 1u, PHI@KC deepseek Over 9.5 1u,
+STL@CHC opus Over 8.0 1u, SF@COL deepseek Over 13.0 3u) -- all 6 hand-derived win/loss/push
+results matched the grader's recorded result exactly. Grader trusted.
+
+  - **Per-track summary (all 13 games final, 91 game x model pairs, CLV unavailable --
+    see below):**
+    - M1: kimi +6.2u (+11.6% ROI), gemini +4.1u (+6.4%), qwen +3.0u (+11.9%), opus -2.5u
+      (-6.2%), deepseek -2.8u (-4.6%), glm -5.6u (-28.1%), chatgpt -8.6u (-21.0%).
+    - M2: qwen +3.0u (+11.9%), gemini +1.7u (+10.3%), chatgpt +1.3u (+6.7%), kimi -0.3u
+      (-1.3%), opus -2.7u (-11.8%), deepseek -5.6u (-10.7%). (glm has no M2 -- no API entry,
+      item 4.)
+    - Consensus (per model, priced at Method 1's fire price -- see caveat below): opus
+      +0.9u (+90.9%, n=3), kimi +1.7u (+42.0%, n=3), gemini +0.0u (n=1, LEAN only),
+      deepseek -1.0u (-25.0%, n=2), chatgpt -1.0u (-100%, n=3). qwen +3.0u (+12.4%, n=19)
+      reported separately, quarantined as degenerate (below).
+  - **Consensus excluding qwen (the real independent-predictor signal):** W=4 L=7 P=1,
+    units_net=+0.6u, roi=+5.9%, n=12 graded legs (matches the 4 ML + 8 totals clears counted
+    in the shadow-run analysis above). **Explicitly flagged as too small a sample to be
+    signal -- this is the first real data point on the consensus system, not a result.**
+  - **qwen consensus quarantined as degenerate:** W=9 L=10 P=0, +3.0u, +12.4% ROI, but M1==M2
+    for qwen (item 3) so its "agreements" are not independent two-predictor signal -- kept
+    out of the pooled consensus number above, tracked on its own.
+  - **CLV: unavailable for every row on this slate.** All 13 games were already Final and
+    off TheOddsAPI's live board before any closing_odds.json could be captured for them (the
+    slate finished hours before grading ran the next day) -- no line was fabricated or
+    approximated to fill the gap. Root cause: `fetch_closing_odds.py` exists and works
+    (fork of fetch_odds.py, writes `daily/{sport}/{date}/{game_id}/closing_odds.json`) but is
+    **not wired into anything** -- confirmed zero references to it in `run_lineup_watcher.py`
+    or `run_picks.py` (grepped clean). A watcher-integrated per-game closing capture (fire
+    once near each game's first pitch, dedup via a small ledger like `_fired.json`) was
+    proposed and deliberately deferred -- moot for this already-finished slate, build before
+    the next live one so it doesn't lose the closing window again.
+  - **Method caveat:** consensus legs have no price of their own (consensus.py compares only
+    model_p/mean_total, never market data) -- graded here using **Method 1's fire-time price**
+    (M1 fires first, at T-60) per owner decision. Consensus ROI numbers above are therefore
+    **not directly comparable** to M1's or M2's own ROI, which each use their own fire price.
+
 ## Real end-to-end smoke test (2026-07-04/05) — first full watcher run with live M2 API
 scripts/run_lineup_watcher.py run unattended, real slate (PIT@WAS), full 7-model roster,
 real Option A API dispatch (kimi/chatgpt/opus/deepseek, no --mock-m2-api), from lineup-poll
