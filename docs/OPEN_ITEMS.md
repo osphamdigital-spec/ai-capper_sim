@@ -1,5 +1,30 @@
 # OPEN ITEMS
 
+## First full-slate shadow run (2026-07-05) -- real 13-game MLB slate, all clusters fired
+scripts/run_lineup_watcher.py ran unattended over a real 13-game slate (CHW@CLE deliberately
+excluded -- Chris Murphy absent from the FanGraphs GB/FB export), full pipeline
+(fetch_all -> watcher -> M1 local + M2 real Option A API with parallel dispatch + retry now
+live -> consensus), all 7 clusters fired, zero unexpected crashes. This clears the last
+production-ready gate the PIT@WAS single-game run (below) left open: a real (non-mock),
+multi-game, unattended full-slate run. Analyzed with new `scripts/analyze_shadow_run.py`
+(read-only, reusable for future slates; kept in repo).
+
+  - **Stage tally (91 = 13 games x 7 models):** m1 91/91 ok, consensus 91/91 ok, m2 78 ok /
+    13 failed. All 13 m2 failures are glm (designed: no API entry / no predictor doc --
+    tracked in item 4 below). Zero anomalous failures anywhere.
+  - **Consensus signal, qwen separated out (item 3):** raw ML cleared 16/91, totals cleared
+    15/91 across all 7 models. Excluding qwen (the 6 independent models, 78 pairs): ML
+    cleared 4, totals cleared 8. qwen alone (13 pairs, degenerate M1==M2): ML cleared 12/13,
+    totals cleared 7/13. Conclusion: qwen's non-independence inflates the raw clear count
+    roughly 3x; the true independent consensus signal is thin but non-zero on this slate --
+    the gate bets sparingly, not never.
+  - **Watch items surfaced, not fixed:** deepseek M2 and glm M1 each hit model_p=1.0 on one
+    game (near-degenerate certainty, continues the watch item from the PIT@WAS run below --
+    now recurring across models rather than a one-off). 5 of the 6 out-of-[6,13]
+    mean_totals cluster on a single game (game_id a2dde9d9...) across multiple models --
+    worth checking that game's inputs for a data quirk next time it recurs. Non-independence
+    remains isolated to qwen -- no other model showed identical M1/M2 on this slate.
+
 ## Real end-to-end smoke test (2026-07-04/05) — first full watcher run with live M2 API
 scripts/run_lineup_watcher.py run unattended, real slate (PIT@WAS), full 7-model roster,
 real Option A API dispatch (kimi/chatgpt/opus/deepseek, no --mock-m2-api), from lineup-poll
