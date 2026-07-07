@@ -66,6 +66,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from fetch_method2_bundle import parse_splits   # reused, not rewritten
 from config import assert_no_leakage             # shared, not duplicated
+from tz_util import ET                          # canonical slate timezone (CLAUDE.md TIMEZONE rule)
 
 STATIC_DIR = PROJECT_ROOT / "data" / "mlb"
 
@@ -110,13 +111,29 @@ TEAM_ABBR = {
 }
 
 
-def assert_file_not_leaked(path: Path, stats_through_date: str) -> None:
+def assert_file_not_leaked(path: Path, stats_through_date: str,
+                           skip_leakage_check: bool = False) -> None:
     """
     File-level leakage check: treat the file's mtime as a single dated
     "record" and run it through the shared config.assert_no_leakage(), rather
     than inventing a separate check. Hard-fails if mtime > stats_through_date.
+
+    skip_leakage_check is an owner-confirmed override for a same-day file
+    refresh whose underlying stats content is confirmed still leakage-safe
+    (mtime is just the day of the refresh, not a proxy for real content) --
+    never use it to silence an actual leak.
+
+    mtime is read in ET (the canonical slate timezone, CLAUDE.md TIMEZONE
+    rule), not the machine's local timezone -- an AEST-local owner refreshing
+    this file after US games finish would otherwise see the mtime roll to the
+    next ET day and trip this guard on content that is genuinely still only
+    through the ET cutoff.
     """
-    mtime_date = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d")
+    mtime_date = datetime.fromtimestamp(path.stat().st_mtime, tz=ET).strftime("%Y-%m-%d")
+    if skip_leakage_check:
+        print(f"  [LEAKAGE CHECK SKIPPED] {path.name} mtime={mtime_date} "
+              f"(stats_through_date={stats_through_date}) -- --skip-leakage-check passed")
+        return
     assert_no_leakage([{"date": mtime_date}], stats_through_date, date_key="date")
 
 
@@ -174,7 +191,7 @@ def save_json_atomic(path: Path, doc) -> None:
     tmp.replace(path)
 
 
-def fetch_team_offense_splits(sport: str, date: str) -> None:
+def fetch_team_offense_splits(sport: str, date: str, skip_leakage_check: bool = False) -> None:
     games_path = PROJECT_ROOT / "data" / sport / date / "games.json"
     if not games_path.exists():
         print(f"ERROR: games.json not found at {games_path}")
@@ -193,7 +210,7 @@ def fetch_team_offense_splits(sport: str, date: str) -> None:
         if not path.exists():
             print(f"ERROR: static split file not found: {path}")
             sys.exit(1)
-        assert_file_not_leaked(path, stats_through_date)   # hard-fails on violation
+        assert_file_not_leaked(path, stats_through_date, skip_leakage_check)   # hard-fails on violation unless skipped
 
     print(f"\n{'='*55}")
     print(f"  FETCH TEAM OFFENSE SPLITS  {sport.upper()}  {date}")
@@ -273,6 +290,16 @@ if __name__ == "__main__":
     )
     parser.add_argument("--date", required=True, help="Slate date YYYY-MM-DD (US Eastern).")
     parser.add_argument("--sport", default="mlb", help="Sport code (default: mlb)")
+    parser.add_argument(
+        "--skip-leakage-check", dest="skip_leakage_check", action="store_true",
+        help="Skip the splits-file mtime leakage guard. Owner-confirmed override only -- "
+             "use when a file's mtime is same-day-or-later but its underlying stats "
+             "content is confirmed to still be leakage-safe. Never use to silence a real "
+             "leak. NOTE: the guard now reads mtime in ET (not local time), so an "
+             "AEST-owner's same-day refresh rarely trips it anymore -- this flag is a "
+             "fallback, not the primary path."
+    )
     args = parser.parse_args()
 
-    fetch_team_offense_splits(sport=args.sport, date=args.date)
+    fetch_team_offense_splits(sport=args.sport, date=args.date,
+                              skip_leakage_check=args.skip_leakage_check)

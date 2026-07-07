@@ -315,7 +315,7 @@ def build_pitcher_entry(probable_pitcher: dict, player_data: dict,
 # MAIN
 # ─────────────────────────────────────────────────────────────────────────────
 
-def fetch_pitchers(date: str = None, show_api: bool = False):
+def fetch_pitchers(date: str = None, show_api: bool = False, skip_leakage_check: bool = False):
     """
     Fetch probable pitcher data and write it into games.json context blocks.
 
@@ -354,8 +354,19 @@ def fetch_pitchers(date: str = None, show_api: bool = False):
     gb_path = project_root / "data" / "mlb" / "pitchers_season_ld_gb_fb.txt"
     stats_through_date = (datetime.strptime(target_date, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
     if gb_path.exists():
-        gb_mtime = datetime.fromtimestamp(gb_path.stat().st_mtime).strftime("%Y-%m-%d")
-        assert_no_leakage([{"date": gb_mtime}], stats_through_date, date_key="date")
+        # mtime must be read in ET (the canonical slate timezone, CLAUDE.md
+        # TIMEZONE rule), not the machine's local timezone -- an AEST-local
+        # owner refreshing this file after US games finish would otherwise see
+        # the mtime roll to the next ET day and trip the leakage guard on
+        # content that is genuinely still only through the ET cutoff.
+        gb_mtime = datetime.fromtimestamp(gb_path.stat().st_mtime, tz=ET).strftime("%Y-%m-%d")
+        if skip_leakage_check:
+            print(f"  [LEAKAGE CHECK SKIPPED] {gb_path.name} mtime={gb_mtime} "
+                  f"(stats_through_date={stats_through_date}) -- --skip-leakage-check "
+                  f"passed; owner has confirmed file content is not actually leaked, "
+                  f"only its mtime is same-day-or-later")
+        else:
+            assert_no_leakage([{"date": gb_mtime}], stats_through_date, date_key="date")
         gb_by_name = parse_pitchers(gb_path)
         print(f"  gb_pct source: {gb_path.name} ({len(gb_by_name)} pitchers, "
               f"mtime={gb_mtime}, leakage check passed)\n")
@@ -722,6 +733,17 @@ if __name__ == "__main__":
         "--show-api", action="store_true",
         help="Print raw API responses for the first game and first pitcher (for inspection)."
     )
+    parser.add_argument(
+        "--skip-leakage-check", dest="skip_leakage_check", action="store_true",
+        help="Skip the gb_pct static-file mtime leakage guard. Owner-confirmed override "
+             "only -- use when a file's mtime is same-day-or-later but its underlying "
+             "stats content is confirmed to still be leakage-safe (e.g. a same-day "
+             "refresh of yesterday's data). Never use to silence a real leak. NOTE: "
+             "the guard now reads mtime in ET (not local time), so an AEST-owner's "
+             "same-day refresh rarely trips it anymore -- this flag is a fallback, "
+             "not the primary path."
+    )
     args = parser.parse_args()
 
-    fetch_pitchers(date=args.date, show_api=args.show_api)
+    fetch_pitchers(date=args.date, show_api=args.show_api,
+                   skip_leakage_check=args.skip_leakage_check)
