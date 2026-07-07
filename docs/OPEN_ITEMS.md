@@ -1,5 +1,25 @@
 # OPEN ITEMS
 
+## Leakage guard mtime timezone fix (2026-07-07)
+`fetch_pitchers.py` and `fetch_team_offense_splits.py` derive a static file's as-of date
+from its mtime (`config.assert_no_leakage()`'s proxy, since these files carry no
+per-record date column) via `datetime.fromtimestamp(mtime)` -- which used the MACHINE's
+LOCAL timezone. The owner is AEST; the canonical slate timezone is US Eastern (CLAUDE.md
+TIMEZONE rule). Refreshing a static file in the AEST evening (US daytime/late-game hours)
+made its mtime read as the NEXT ET calendar day, so the guard compared a same-ET-day
+refresh against `stats_through_date` and hard-failed even though the underlying stats
+content was genuinely still leakage-safe. Reproduced live 2026-07-06: 5 static files
+refreshed at 2026-07-06 13:32 AEST read as mtime=2026-07-06 under naive local time (>
+stats_through_date=2026-07-05, guard fires) but mtime=2026-07-05 23:32 EDT under ET-aware
+reading (== stats_through_date, guard passes) -- same files, same timestamps, correct
+result once read in the canonical timezone.
+
+Fixed: both scripts now read mtime via `datetime.fromtimestamp(mtime, tz=ET)` (`tz_util.ET`,
+the same DST-safe ET handling `stats_through_date` itself already uses) before deriving the
+date string. `--skip-leakage-check` (added 2026-07-06 as the immediate unblock for this
+exact bug) is kept as a manual, owner-confirmed override for a genuine edge case, but is now
+a fallback, not the primary path -- the ET fix should make it rarely needed going forward.
+
 ## First full-slate shadow run (2026-07-05) -- real 13-game MLB slate, all clusters fired
 scripts/run_lineup_watcher.py ran unattended over a real 13-game slate (CHW@CLE deliberately
 excluded -- Chris Murphy absent from the FanGraphs GB/FB export), full pipeline

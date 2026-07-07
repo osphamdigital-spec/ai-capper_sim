@@ -66,6 +66,36 @@ T-60 fire; `scripts/build_prompt.py` assembles prompts; `scripts/run_picks.py` o
 API dispatch, Layer B, and logging. `scripts/run_method1_local.py` runs the frozen
 baseline. Watcher output/dedup/heartbeat live under `daily/{sport}/{date}/`.)
 
+The same poll loop also owns **closing-line capture**: independent of clustering or lineup
+confirmation, each game's capture window opens `CLOSING_CAPTURE_MINS_BEFORE` (5) minutes
+before its first pitch. Once at least one game is due and not yet captured, the watcher
+calls `scripts/fetch_closing_odds.py` once per tick (one API call covers the whole day's
+board, so it is never called once per game) and records the returned game_ids in
+`daily/{sport}/{date}/_closing_captured.json` — a separate dedup ledger from `_fired.json`
+(closing capture is per-game market data, not a prediction-pipeline stage). A capture
+failure is logged and retried on the next tick; it never stops the watcher.
+
+**Pre-slate readiness.** `scripts/fetch_all.py` runs the full context-fetch chain once per
+morning (odds → team stats/pitchers → offense splits → park factors/bullpen/weather/
+umpires) standalone, before the watcher starts, then runs a readiness gate: it re-derives
+each game's fire-time payload and fails loud if any field is neutral-defaulted beyond an
+explicitly expected set (probable pitcher not yet posted, a starter with zero MLB starts
+this season, or an indoor venue's weather fields — domes never get a weather API call, so
+those staying neutral is correct, not missing data). One script failing does not abort the
+chain; the readiness gate is what turns "some fields neutral" into a loud, decision-worthy
+signal before the watcher fires on the slate.
+
+**Leakage guard (static files).** Some real-data joins (`fetch_pitchers.py`'s gb_pct,
+`fetch_team_offense_splits.py`'s splits files) come from static files with no per-record
+date column, so `config.assert_no_leakage()` uses the file's mtime as an as-of proxy,
+hard-failing if the mtime is after `stats_through_date` (slate_date - 1). The mtime is read
+in **US Eastern** — the canonical slate timezone (see TIMEZONE below) — not the machine's
+local timezone, so an AEST-based owner refreshing a static file after US games finish does
+not see it falsely roll to the next ET day and trip the guard. Both scripts also expose a
+`--skip-leakage-check` flag as a manual, owner-confirmed override for the rare case where
+the guard still fires on content that is confirmed leakage-safe; with the ET fix in place
+this should be a fallback, not the primary path.
+
 ## The two predictors
 
 **Method 1 — frozen local baseline (`scripts/run_method1_local.py`).**
@@ -142,9 +172,10 @@ same game result, independently, so each layer's real edge is measured on its ow
    result, at its `final_unit` sizing. Measures the product as shipped.
 
 Each track also gets **closing-line value (CLV)**: the fire-time price is compared to the
-closing line captured post-pitch. Grading + CLV live in `scripts/grade_picks.py` and
-`scripts/fetch_closing_odds.py`; raw per-bucket calibration is produced by
-`scripts/build_calibration.py` (numbers only — no verdicts, no named-leak instructions).
+closing line captured near first pitch (see `CLOSING_CAPTURE_MINS_BEFORE` above). Grading +
+CLV live in `scripts/grade_picks.py` and `scripts/fetch_closing_odds.py`; raw per-bucket
+calibration is produced by `scripts/build_calibration.py` (numbers only — no verdicts, no
+named-leak instructions).
 
 **Backtest boundary (keep sharp):** the consensus RULE is deterministic and unit-testable,
 and Method 1 is backtestable once a leakage-safe historical loader exists. But the consensus
