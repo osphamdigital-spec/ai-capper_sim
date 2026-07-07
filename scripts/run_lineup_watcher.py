@@ -22,7 +22,11 @@ Reads:
 Writes:
     data/{sport}/{date}/games.json          -- updated with confirmed lineup data
     daily/{sport}/{date}/_fired.json        -- cluster/game dedup ledger (crash-safe)
+    daily/{sport}/{date}/_closing_captured.json  -- closing-odds capture dedup ledger
     daily/{sport}/{date}/{game_id}/{model}_prompt.txt  -- via build_prompt()
+    daily/{sport}/{date}/{game_id}/closing_odds.json   -- via fetch_closing_odds(),
+                                             captured T-minus CLOSING_CAPTURE_MINS_BEFORE
+                                             of that game's first pitch
 """
 
 import argparse
@@ -60,6 +64,7 @@ from run_picks import (
 from config import M2_MAX_CONCURRENCY   # tunable, never hardcoded -- see config.py
 from author_method2 import FENCE_RE   # reused, not rebuilt -- same fence regex as authoring
 from consensus import build_consensus_record   # layer 3 -- standalone, never fed back into M1/M2
+from fetch_closing_odds import fetch_closing_odds   # per-game closing-line capture (CLV)
 
 # ---------------------------------------------------------------------------
 # Constants (all overridable via command-line args)
@@ -67,6 +72,18 @@ from consensus import build_consensus_record   # layer 3 -- standalone, never fe
 MLB_API_BASE        = "https://statsapi.mlb.com/api/v1"
 CLUSTER_WINDOW_MINS = 40    # games within 40 min of each other -> same cluster
 FIRE_BEFORE_MINS    = 60    # fire cluster at T-60 before earliest first pitch
+
+# Closing-line capture window: open it CLOSING_CAPTURE_MINS_BEFORE minutes
+# before a game's first pitch, close it CLOSING_CAPTURE_GRACE_MINS after --
+# a bounded window, not "due forever". A game already inside this window when
+# the watcher restarts (or a poll tick is late) is still captured on the next
+# tick; a game whose window has already closed without a successful capture
+# is marked unavailable (never retried -- see mark_closing_unavailable) rather
+# than retried every tick until the watcher exits (unbounded API-credit burn
+# for a game that will never yield a real closing line once first pitch has
+# passed by more than a few minutes).
+CLOSING_CAPTURE_MINS_BEFORE = 5
+CLOSING_CAPTURE_GRACE_MINS  = 3
 
 # Machine-specific Python path -- used only if subprocess calls are ever needed.
 # All internal calls use direct imports, not subprocess.
@@ -206,6 +223,61 @@ def mark_cluster_fired(fired_path: Path, fired_doc: dict,
         if gid not in fired_doc["fired_games"]:
             fired_doc["fired_games"].append(gid)
     save_json(fired_path, fired_doc)
+
+
+# ---------------------------------------------------------------------------
+# _closing_captured.json -- closing-odds capture dedup ledger (per game, not
+# per model -- CLV is one line per game, shared across every model's picks).
+# Separate file from _fired.json/_processed.json: a distinct concern (market
+# data capture, not prediction pipeline stage resolution) with its own
+# timing (opens near first pitch, independent of cluster fire/lineup confirm).
+# ---------------------------------------------------------------------------
+
+def load_closing_ledger(path: Path) -> dict:
+    """
+    Load _closing_captured.json. Corrupt/missing file -> start fresh.
+    "captured_games" -- a real closing_odds.json was written for this game_id.
+    "unavailable_games" -- the capture window closed (T+CLOSING_CAPTURE_GRACE_MINS
+    past first pitch) without a successful capture; permanently not retried.
+    Grading must treat these two differently: captured -> compute CLV,
+    unavailable -> report CLV as unavailable, never fabricated/approximated.
+    """
+    if not path.exists():
+        return {"captured_games": [], "unavailable_games": []}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc.setdefault("captured_games", [])
+        doc.setdefault("unavailable_games", [])
+        return doc
+    except Exception:
+        return {"captured_games": [], "unavailable_games": []}
+
+
+def mark_closing_captured(path: Path, doc: dict, game_ids: list) -> None:
+    """Record game_ids as closing-captured (real closing_odds.json written) and save atomically."""
+    changed = False
+    for gid in game_ids:
+        if gid not in doc["captured_games"]:
+            doc["captured_games"].append(gid)
+            changed = True
+    if changed:
+        save_json(path, doc)
+
+
+def mark_closing_unavailable(path: Path, doc: dict, game_ids: list) -> None:
+    """
+    Record game_ids as closing-unavailable (capture window closed without a
+    successful capture) and save atomically. Distinct from captured_games --
+    never a real line, so grading must report CLV as unavailable for these,
+    not silently skip or approximate.
+    """
+    changed = False
+    for gid in game_ids:
+        if gid not in doc["unavailable_games"]:
+            doc["unavailable_games"].append(gid)
+            changed = True
+    if changed:
+        save_json(path, doc)
 
 
 # ---------------------------------------------------------------------------
@@ -1001,6 +1073,7 @@ def run_watcher(sport: str, date: str, poll_secs: int, dry_run: bool,
     games_path  = data_dir  / "games.json"
     fired_path  = daily_dir / "_fired.json"
     ledger_path = daily_dir / "_processed.json"   # unified m1/m2/consensus ledger
+    closing_path = daily_dir / "_closing_captured.json"   # closing-odds capture ledger
 
     daily_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1016,10 +1089,13 @@ def run_watcher(sport: str, date: str, poll_secs: int, dry_run: bool,
     # -- Load prior fired state + unified ledger (both survive crash/restart) --
     fired_doc = load_fired(fired_path)
     ledger    = load_ledger(ledger_path)
+    closing_doc = load_closing_ledger(closing_path)
     n_resolved = sum(1 for v in ledger.values() if all(s in v for s in LEDGER_STAGES))
     print(f"[STARTUP] Fired clusters already logged: {fired_doc['fired_clusters']}")
     print(f"[STARTUP] Fired games already logged:    {len(fired_doc['fired_games'])}")
-    print(f"[STARTUP] Ledger entries: {len(ledger)}  fully resolved: {n_resolved}\n")
+    print(f"[STARTUP] Ledger entries: {len(ledger)}  fully resolved: {n_resolved}")
+    print(f"[STARTUP] Closing odds already captured: {len(closing_doc['captured_games'])}  "
+          f"unavailable: {len(closing_doc['unavailable_games'])}\n")
 
     tick = 0
 
@@ -1123,6 +1199,63 @@ def run_watcher(sport: str, date: str, poll_secs: int, dry_run: bool,
                 print(f"  [CLUSTER ERROR] cluster={ckey} -- unexpected failure: {e}")
                 traceback.print_exc()
                 print(f"  [CLUSTER ERROR] cluster={ckey} -- continuing to next cluster/tick")
+
+        # ── Closing-odds capture pass ────────────────────────────────────────
+        # Independent of clustering/confirmation -- fires per-game once its
+        # capture window opens (T-minus CLOSING_CAPTURE_MINS_BEFORE), whether
+        # or not that game's lineups ever confirmed. One API call covers the
+        # whole day's board, so it's only made when at least one game is due
+        # and uncaptured -- never once per due game (TheOddsAPI credits are
+        # metered per call, not per game returned). The window is BOUNDED at
+        # T-plus-CLOSING_CAPTURE_GRACE_MINS -- a game still uncaptured once
+        # its window closes is marked unavailable and never retried again
+        # (retrying after first pitch can't yield a valid closing line anyway,
+        # and an unbounded retry would burn one API call per tick forever for
+        # a game that never appears on the board).
+        unresolved = [
+            g for g in games
+            if g["game_id"] not in closing_doc["captured_games"]
+            and g["game_id"] not in closing_doc["unavailable_games"]
+        ]
+        due_now = [
+            g for g in unresolved
+            if parse_game_dt(g) - timedelta(minutes=CLOSING_CAPTURE_MINS_BEFORE)
+               <= now_utc_dt
+               <= parse_game_dt(g) + timedelta(minutes=CLOSING_CAPTURE_GRACE_MINS)
+        ]
+        expired = [
+            g for g in unresolved
+            if now_utc_dt > parse_game_dt(g) + timedelta(minutes=CLOSING_CAPTURE_GRACE_MINS)
+        ]
+
+        if due_now:
+            matchups = ", ".join(
+                f"{g['away']['abbr']}@{g['home']['abbr']}" for g in due_now
+            )
+            print(f"  [CLOSING] {len(due_now)} game(s) due for capture: {matchups}")
+            try:
+                written_ids = fetch_closing_odds(sport=sport, date=date)
+                mark_closing_captured(closing_path, closing_doc, written_ids)
+                still_missing = [g["game_id"] for g in due_now
+                                  if g["game_id"] not in written_ids]
+                if still_missing:
+                    print(f"  [CLOSING] {len(still_missing)} due game(s) not on the live "
+                          f"board this call -- will retry until window closes "
+                          f"(T+{CLOSING_CAPTURE_GRACE_MINS}min): {still_missing}")
+            except Exception as e:
+                print(f"  [CLOSING ERROR] capture call failed -- {e}")
+                print(f"  [CLOSING ERROR] will retry next tick (if still in window), "
+                      f"watcher continues")
+
+        if expired:
+            expired_ids = [g["game_id"] for g in expired]
+            matchups = ", ".join(
+                f"{g['away']['abbr']}@{g['home']['abbr']}" for g in expired
+            )
+            print(f"  [CLOSING] {len(expired)} game(s) window closed uncaptured -- "
+                  f"marking unavailable (CLV will report unavailable, never fabricated): "
+                  f"{matchups}")
+            mark_closing_unavailable(closing_path, closing_doc, expired_ids)
 
         # ── Exit condition ───────────────────────────────────────────────────
         # Exit when all games have started -- no further lineup confirmations

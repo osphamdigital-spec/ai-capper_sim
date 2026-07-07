@@ -9,8 +9,11 @@ Unlike fetch_odds.py (which writes the whole games.json), this writes a small
 per-game file:
     daily/{sport}/{date}/{game_id}/closing_odds.json
 
-Fired post-first-pitch, either by run_picks.py (after it logs a pick) or
-standalone from the command line.
+Fired post-first-pitch -- either from run_lineup_watcher.py's poll loop (via
+a per-game capture window, see CLOSING_CAPTURE_MINS_BEFORE there) or standalone
+from the command line. Library calls (fetch_closing_odds()) raise ValueError/
+RuntimeError instead of sys.exit() so an embedding caller can catch and
+continue; only the CLI __main__ block below converts failures to sys.exit(1).
 
 Source + validation are identical to fetch_odds.py: TheOddsAPI, american odds,
 price guard -3000..+3000.
@@ -129,18 +132,22 @@ def median_american(prices: list):
 
 
 def api_get(url: str, params: dict):
-    """GET TheOddsAPI. Returns (body, headers). Exits on HTTP error."""
+    """
+    GET TheOddsAPI. Returns (body, headers). Raises RuntimeError on failure --
+    never sys.exit(), so a caller embedding this as a library (e.g. the
+    watcher's poll loop) can catch and continue instead of the whole process
+    dying. The CLI __main__ block below is what turns this back into a
+    sys.exit(1) for standalone command-line use.
+    """
     full_url = url + "?" + urllib.parse.urlencode(params)
     try:
         with urllib.request.urlopen(full_url, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8")), dict(resp.headers)
     except urllib.error.HTTPError as e:
-        print(f"ERROR: API returned HTTP {e.code}")
-        print(f"  {e.read().decode('utf-8')}")
-        sys.exit(1)
+        body = e.read().decode("utf-8")
+        raise RuntimeError(f"API returned HTTP {e.code}: {body}") from e
     except urllib.error.URLError as e:
-        print(f"ERROR: Connection failed -- {e.reason}")
-        sys.exit(1)
+        raise RuntimeError(f"Connection failed -- {e.reason}") from e
 
 
 # ---------------------------------------------------------------------------
@@ -212,16 +219,24 @@ def parse_closing(event: dict, sport: str) -> dict:
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-def fetch_closing_odds(sport: str = "mlb", date: str = None, game_id: str = None):
+def fetch_closing_odds(sport: str = "mlb", date: str = None, game_id: str = None) -> list:
+    """
+    Capture closing odds for a slate (or one game_id). Returns the list of
+    game_ids actually written (whatever TheOddsAPI's current board still has
+    for that date) -- callers that need to track what got captured (e.g. the
+    watcher's own dedup ledger) use this instead of re-reading the directory.
+
+    Raises ValueError/RuntimeError on failure -- never sys.exit() -- so this
+    is safe to call as a library function from a long-running process. The
+    __main__ block below converts failures back into sys.exit(1) for CLI use.
+    """
     sport = sport.lower()
     if sport not in SPORT_API_KEYS:
-        print(f"ERROR: unknown sport '{sport}'. Valid: {list(SPORT_API_KEYS)}")
-        sys.exit(1)
+        raise ValueError(f"unknown sport '{sport}'. Valid: {list(SPORT_API_KEYS)}")
 
     api_key = os.environ.get("ODDS_API_KEY")
     if not api_key:
-        print("ERROR: ODDS_API_KEY not set (add to .env).")
-        sys.exit(1)
+        raise ValueError("ODDS_API_KEY not set (add to .env).")
 
     target_date = date or datetime.now(ET).strftime("%Y-%m-%d")
     root        = Path(__file__).parent.parent
@@ -247,7 +262,7 @@ def fetch_closing_odds(sport: str = "mlb", date: str = None, game_id: str = None
     print(f"  Events: {len(raw)}  |  Credits remaining: {remaining}\n")
 
     # Filter to slate date (and optionally one game_id)
-    written = 0
+    written_ids = []
     for event in raw:
         if utc_to_et_date(event["commence_time"]) != target_date:
             continue
@@ -270,9 +285,10 @@ def fetch_closing_odds(sport: str = "mlb", date: str = None, game_id: str = None
         tot_s = f"{tot['line']}" if tot else "n/a"
         print(f"  [CLOSE] {record['away_abbr']}@{record['home_abbr']} "
               f"ML {ml_s}  O/U {tot_s}  -> {out_path.relative_to(root)}")
-        written += 1
+        written_ids.append(record["game_id"])
 
-    print(f"\nDone. Wrote {written} closing_odds.json file(s).\n")
+    print(f"\nDone. Wrote {len(written_ids)} closing_odds.json file(s).\n")
+    return written_ids
 
 
 if __name__ == "__main__":
@@ -282,4 +298,8 @@ if __name__ == "__main__":
     parser.add_argument("--game-id", dest="game_id", default=None,
                         help="Capture one game only (omit = all games on slate)")
     args = parser.parse_args()
-    fetch_closing_odds(sport=args.sport, date=args.date, game_id=args.game_id)
+    try:
+        fetch_closing_odds(sport=args.sport, date=args.date, game_id=args.game_id)
+    except (ValueError, RuntimeError) as e:
+        print(f"ERROR: {e}")
+        sys.exit(1)
