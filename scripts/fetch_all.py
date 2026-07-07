@@ -157,8 +157,8 @@ SIDE_TO_CONTEXT_PITCHER = {"team_a": "pitcher_away", "team_b": "pitcher_home"}
 def classify_unexpected(payload: dict, neutral_fields: list, context: dict) -> list:
     """
     Split neutral_fields into expected vs unexpected (a real fetch/join
-    failure). Two expected-neutral conditions, both meaning "there is
-    genuinely little/no real data to join for this side, not a fetch bug":
+    failure). Three expected-neutral conditions, all meaning "there is
+    genuinely little/no real data to join here, not a fetch bug":
 
       1. Probable pitcher not posted yet -- starter.name == "DATA UNAVAILABLE".
       2. Probable pitcher IS posted but has 0 or no recorded MLB starts this
@@ -171,10 +171,17 @@ def classify_unexpected(payload: dict, neutral_fields: list, context: dict) -> l
          at all, rostered under a minor-league affiliate per the schedule
          hydrate). Neither is a join bug -- there is no real starter rate
          data to join yet for either.
+      3. Indoor venue (context.weather.roof == "dome") -- fetch_weather.py
+         deliberately skips the API call for domes (weather not applicable),
+         so weather.* staying neutral is correct, not missing data. Verified
+         live 2026-07-06: NYY@TB at Tropicana Field, context.weather.roof ==
+         "dome", note == "Indoor stadium -- weather not applicable".
 
     doubleheader is never in neutral_fields at all (build_fire_payload always
     hardcodes it, never appends it) so it needs no special-casing here.
     """
+    is_dome = (context.get("weather") or {}).get("roof") == "dome"
+
     unexpected = []
     for field in neutral_fields:
         side_prefix = field.split(".", 1)[0]          # "team_a" / "team_b" / "park" / "weather"
@@ -190,6 +197,8 @@ def classify_unexpected(payload: dict, neutral_fields: list, context: dict) -> l
             continue  # expected-neutral -- probable pitcher not posted yet
         if pitcher_no_starts_this_season and (".starter." in field or field.endswith("offense.vs_hand")):
             continue  # expected-neutral -- posted, but 0 real MLB starts this season
+        if is_dome and field.startswith("weather."):
+            continue  # expected-neutral -- indoor venue, weather not applicable
         unexpected.append(field)
     return unexpected
 
