@@ -224,12 +224,28 @@ def run_readiness_gate(sport: str, date: str) -> bool:
     print(f"  READINESS GATE  --  {sport}  {date}  ({len(games)} games)")
     print(f"{'='*60}")
 
-    problems = {}   # game_id -> unexpected neutral fields
+    problems = {}   # game_id -> list of problem descriptions
     for game in games:
         gid = game.get("game_id", "?")
+
+        # ── mlb_game_pk check — independent of build_fire_payload/neutral-fields ──
+        # mlb_game_pk isn't part of that payload at all, so its absence produced
+        # zero signal here before (2026-07-07 incident: fetch_pitchers crashed on
+        # the leakage guard, mlb_game_pk stayed unset for all 16 games, this gate
+        # still printed SLATE READY). run_lineup_watcher.py's confirmed-gate
+        # (~989-994) hard-requires this field to join to the MLB lineup API --
+        # without it a game can NEVER be marked confirmed and NEVER fires a pick,
+        # so treat it as at least as blocking as an unexpected neutral field.
+        if game.get("mlb_game_pk") is None:
+            problems.setdefault(gid, []).append(
+                "mlb_game_pk missing -- the watcher cannot confirm this game's "
+                "lineup and it will NEVER fire a pick (see run_lineup_watcher.py "
+                "confirmed-gate); check fetch_pitchers.py's log/output for this date"
+            )
+
         payload, neutral_fields = get_neutral_fields(game, date)
         if payload is None:
-            problems[gid] = ["build_fire_payload() raised -- see error above"]
+            problems.setdefault(gid, []).append("build_fire_payload() raised -- see error above")
             continue
 
         unexpected = classify_unexpected(payload, neutral_fields, game.get("context") or {})
@@ -237,7 +253,7 @@ def run_readiness_gate(sport: str, date: str) -> bool:
         print(f"  {gid} -- {len(neutral_fields)} neutral "
               f"({expected_n} expected-unposted, {len(unexpected)} unexpected)")
         if unexpected:
-            problems[gid] = unexpected
+            problems.setdefault(gid, []).extend(unexpected)
 
     print(f"{'='*60}")
 

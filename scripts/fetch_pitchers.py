@@ -40,6 +40,26 @@ from datetime import date as date_cls, datetime, timedelta, timezone
 from pathlib import Path
 from tz_util import ET
 
+
+class _Tee:
+    """Duplicate writes to multiple streams (console + a persistent log file).
+
+    2026-07-07 incident: fetch_pitchers.py crashed on the leakage guard for
+    that date and no log file existed anywhere to confirm it -- the only
+    evidence was the downstream symptom (mlb_game_pk absent, watcher stuck at
+    0 confirmed all day). Every run must now leave a per-date log on disk.
+    """
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, data):
+        for s in self.streams:
+            s.write(data)
+
+    def flush(self):
+        for s in self.streams:
+            s.flush()
+
 sys.path.insert(0, str(Path(__file__).parent))
 from fetch_method2_bundle import parse_pitchers   # reused, not rewritten (gb_pct)
 from config import assert_no_leakage               # shared, not duplicated
@@ -326,6 +346,30 @@ def fetch_pitchers(date: str = None, show_api: bool = False, skip_leakage_check:
     target_date = date or today_et()
     season = target_date[:4]   # "2026" — used for season stats query
 
+    # ── Persistent per-date log (mirrors daily/mlb/{date}/watcher_live_shadow.log) ──
+    # Every run — success or crash — leaves a record on disk. 2026-07-07 had none.
+    project_root = Path(__file__).parent.parent
+    log_dir = project_root / "daily" / "mlb" / target_date
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "fetch_pitchers.log"
+    log_file = open(log_path, "a", encoding="utf-8")
+    log_file.write(f"\n{'='*70}\n[RUN START] {now_utc()}\n{'='*70}\n")
+    real_stdout = sys.stdout
+    sys.stdout = _Tee(real_stdout, log_file)
+
+    try:
+        _fetch_pitchers_body(target_date, season, show_api, skip_leakage_check, project_root)
+    finally:
+        log_file.write(f"[RUN END] {now_utc()}\n")
+        sys.stdout = real_stdout
+        log_file.close()
+
+
+def _fetch_pitchers_body(target_date: str, season: str, show_api: bool,
+                          skip_leakage_check: bool, project_root: Path):
+    """Original fetch_pitchers() body, factored out so the log-tee wrapper
+    above can guarantee the log file closes even on sys.exit()/exceptions."""
+
     print(f"\n{'='*55}")
     print(f"  FETCH PITCHERS — MLB")
     print(f"  Slate date (US ET): {target_date}")
@@ -333,7 +377,6 @@ def fetch_pitchers(date: str = None, show_api: bool = False, skip_leakage_check:
     print(f"{'='*55}\n")
 
     # ── Load games.json ───────────────────────────────────────────────────────
-    project_root = Path(__file__).parent.parent
     games_path = project_root / "data" / "mlb" / target_date / "games.json"
 
     if not games_path.exists():
@@ -660,6 +703,25 @@ def fetch_pitchers(date: str = None, show_api: bool = False, skip_leakage_check:
         home_name_str = home_pp["fullName"] if home_pp else "TBD"
         print(f"  {matchup}: {away_name_str} vs {home_name_str}")
         updated += 1
+
+    # ── mlb_game_pk summary — loud and explicit ───────────────────────────────
+    # This is the join key run_lineup_watcher.py's confirmed-gate depends on
+    # (run_lineup_watcher.py ~989-994): a game with no mlb_game_pk can NEVER be
+    # marked confirmed, no matter how long the watcher polls. Silent partial
+    # or total failure here was the root cause of the 2026-07-07 zero-picks
+    # incident (leakage-guard crash left all 16 games without it, with no
+    # loud signal anywhere in the output).
+    pk_set_count = sum(1 for g in games if g.get("mlb_game_pk") is not None)
+    print(f"\n{'='*55}")
+    if pk_set_count < len(games):
+        unmatched_desc = ", ".join(no_match) if no_match else "(see WARNING lines above)"
+        print(f"  [MLB_GAME_PK] set {pk_set_count}/{len(games)} -- "
+              f"{len(games) - pk_set_count} game(s) unmatched: {unmatched_desc}")
+        print(f"  !! Games without mlb_game_pk CANNOT be confirmed by the watcher "
+              f"and will NEVER fire picks.")
+    else:
+        print(f"  [MLB_GAME_PK] set {pk_set_count}/{len(games)} -- all games matched")
+    print(f"{'='*55}")
 
     # ── Team-mismatch gate ────────────────────────────────────────────────────
     # If any pitcher's currentTeam didn't match the slot, abort WITHOUT saving.

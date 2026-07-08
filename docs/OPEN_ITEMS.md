@@ -400,3 +400,19 @@ Baseball Savant expected-stats CSV starts with a UTF-8 BOM (U+FEFF) and uses
 "last_name, first_name" as the combined name column (not "player_name"). Fix applied
 in fetch_savant_woba(): strip BOM, look up "last_name, first_name", normalise to
 "First Last" order. 2026 data confirmed indexed (583 rows, HTTP 200).
+
+## Watcher mid-day stuck-pending detector (DEFERRED)
+2026-07-07 incident: fetch_pitchers.py crashed on the leakage guard, leaving
+mlb_game_pk unset for all 16 games; run_lineup_watcher.py's confirmed-gate
+(~989-994) hard-requires mlb_game_pk to join to the MLB lineup API, so every
+game stayed stuck at "pending" all day even though the MLB API itself reported
+16 games with lineups posted -- zero picks fired, with no loud signal until
+after the fact. Two fixes were applied for this (fetch_pitchers.py now prints
+a loud mlb_game_pk match summary + always writes a persistent per-date log;
+fetch_all.py's readiness gate now blocks SLATE READY if any game is missing
+mlb_game_pk). Deferred: the watcher itself does not detect this pattern mid-day
+-- e.g. N consecutive polls with 0 confirmed while the MLB API's confirmed-count
+is > 0 for the same slate. Would surface the incident hours earlier if the
+readiness gate is ever skipped or the field is cleared after a successful gate
+pass. Not built now -- upstream fix (readiness gate) should prevent recurrence;
+revisit only if this pattern recurs despite the gate.
