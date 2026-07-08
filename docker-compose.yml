@@ -1,0 +1,29 @@
+# AI CAPPER SIM — local Postgres for the backtest database.
+# Bring up:   docker compose up -d
+# Shell in:   docker exec -it capper_pg psql -U capper -d capper_sim
+# Stop:       docker compose down            (data persists in the named volume)
+# Wipe:       docker compose down -v         (deletes the volume — destroys data)
+services:
+  db:
+    image: postgres:16
+    container_name: capper_pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: capper
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-capper_local}
+      POSTGRES_DB: capper_sim
+      TZ: America/New_York          # canonical slate timezone (US Eastern)
+    ports:
+      - "5432:5432"
+    volumes:
+      - capper_pgdata:/var/lib/postgresql/data
+      # schema auto-applied ONLY on first init of an empty volume:
+      - ./docs/db/schema_v1.sql:/docker-entrypoint-initdb.d/01_schema_v1.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U capper -d capper_sim"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  capper_pgdata:
