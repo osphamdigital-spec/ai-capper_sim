@@ -204,7 +204,7 @@ def main():
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT game_id, slate_date, stats_through_date, home_team, away_team "
-                "FROM games WHERE extract(year from slate_date) = %s",
+                "FROM games WHERE extract(year from slate_date) = %s AND is_final",
                 (season,),
             )
             db_games = cur.fetchall()
