@@ -12,12 +12,31 @@ WHAT THIS DOES
 --------------
 For a --group (pitchers|hitters) and a date range, hits the FanGraphs
 "major-league leaders" endpoint once per calendar date with
-startdate=<season opener>&enddate=<D> -- FanGraphs' own as-of-date mechanism:
-that query returns each player's CUMULATIVE line from the season opener
-THROUGH date D, exactly the as-of-date semantics this whole project's
+startdate=<season opener>&enddate=<D>&month=1000 -- FanGraphs' own as-of-date
+mechanism (CONFIRMED working against a live render: this returns each
+player's CUMULATIVE line from the season opener THROUGH date D, not a
+season-final line), exactly the as-of-date semantics this whole project's
 leakage rule (docs/INPUT_CONTRACT.md) requires. D never exceeds "yesterday"
 (today's game hasn't necessarily finished, so today is never a safe as-of
 date) -- this script refuses to request a future or today's date.
+
+The season opener anchor and the default fetch range both come from the DB:
+`SELECT min(slate_date) FROM games WHERE year=season AND is_final` (the real
+Opening Day, per the games table this project already trusts), so the fetch
+never wastes requests scraping the empty pre-season window. If DATABASE_URL
+is unreachable, the script does NOT hard-require it -- it falls back to
+requiring an explicit --start instead of guessing a date. --start/--end
+still override the loop range explicitly when given; the FanGraphs anchor
+itself always uses the true DB-discovered season opener regardless (so a
+partial re-fetch, e.g. just one week, doesn't understate cumulative lines).
+
+Dates with zero games played as of the cutoff (early season / off days) are
+NOT an error -- FanGraphs still renders the results table, just with no data
+rows. Those are detected explicitly, logged, written as a 0-row marker CSV
+(so the idempotent resume treats them as done), and skipped -- distinct from
+a real failure (Turnstile not cleared, page didn't load, or a genuinely
+non-empty table missing expected columns), which still raises loudly and
+leaves no file, so a re-run retries it.
 
 It does NOT touch the database. It dumps one raw CSV per date to
 data/fangraphs/{group}/{YYYY-MM-DD}.csv and stops. scripts/load_fangraphs_from_files.py
@@ -41,20 +60,24 @@ hitters) are NOT a guess -- they're the exact ids already live and validated
 in scripts/mlb_data_refresh.py (see its validate_pitchers / validate_splits
 header assertions), reused here unchanged.
 
-UNVERIFIED -- COUNT_TYPE uses FanGraphs' "type=8" Standard-stats preset,
-which is the commonly documented FanGraphs leaderboard preset for raw
-counting stats, but this repo has never rendered it before, so it has not
-been eyeballed against a live page the way the ids above have. Run with
---dry-run-headers FIRST (fetches exactly one date, prints the resulting
-column headers, writes nothing) and confirm TBF/IP/K/BB/HR (pitchers) or
-PA/AB/H/BB/SO/HR (hitters) are actually present before doing a real range.
-If they're not, the header CONSTANT_ID below is the one thing to fix --
-everything downstream (extraction, CSV shape, part 2's loader) is agnostic
-to exactly which ids produced the columns, since it reads by header name.
-Every date this script writes still gets validated against
+STILL UNVERIFIED -- COUNT_TYPE uses FanGraphs' "type=8" Standard-stats
+preset, which is the commonly documented FanGraphs leaderboard preset for
+raw counting stats, but this repo has never rendered it before, so it has
+not been eyeballed against a live page the way the as-of mechanism and rate
+ids above have. Run with --dry-run-headers FIRST (fetches exactly one date
+-- the real, DB-discovered season opener, guaranteed non-empty -- prints the
+resulting column headers, writes nothing) and confirm TBF/IP/K/BB/HR
+(pitchers) or PA/AB/H/BB/SO/HR (hitters) are actually present before doing a
+real range. If they're not, the COUNT_TYPE constant below is the one thing
+to fix -- everything downstream (extraction, CSV shape, part 2's loader) is
+agnostic to exactly which ids produced the columns, since it reads by header
+name. Every populated date this script writes still gets validated against
 REQUIRED_{PITCHER,HITTER}_COLS and will raise loudly (not write a partial/
 wrong file) if a column silently disappears mid-range -- e.g. FanGraphs
 changing a preset -- rather than fabricate the rest of the season quietly.
+The FIRST populated (non-empty) date of every real run also prints its full
+merged header prominently, precisely because COUNT_TYPE has still only ever
+been exercised by the owner manually, never end-to-end by this script.
 
 Usage (PowerShell, from repo root):
     python scripts/fetch_fangraphs_daily.py --group pitchers --dry-run-headers --season 2024
@@ -69,6 +92,7 @@ killed/interrupted run just resumes.
 import argparse
 import csv
 import io
+import os
 import socket
 import subprocess
 import sys
@@ -80,6 +104,7 @@ from playwright.sync_api import sync_playwright, Error as PlaywrightError
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = REPO_ROOT / "data" / "fangraphs"
+DEFAULT_DB = "postgresql://capper:something_local@localhost:5432/capper_sim"
 
 CHROME_PROFILE = REPO_ROOT / "data" / "chrome-profile"
 CHROME_PROFILE.mkdir(parents=True, exist_ok=True)
@@ -160,6 +185,32 @@ def launch_chrome():
     raise RuntimeError("Chrome did not start listening on port 9222 within 30 seconds.")
 
 
+def get_season_first_game_date(season: int):
+    """SELECT min(slate_date) FROM games WHERE year=season AND is_final --
+    the real Opening Day for this season, so the fetch never wastes requests
+    on the empty pre-season window. Returns None (never raises) if
+    DATABASE_URL is unreachable or psycopg2 isn't installed -- this script
+    must not hard-require the DB; callers fall back to --start."""
+    db_url = os.environ.get("DATABASE_URL", DEFAULT_DB)
+    try:
+        import psycopg2
+        conn = psycopg2.connect(db_url, connect_timeout=5)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT min(slate_date) FROM games "
+                    "WHERE extract(year from slate_date) = %s AND is_final",
+                    (season,),
+                )
+                (result,) = cur.fetchone()
+            return result
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"  NOTE: couldn't look up season {season}'s first game date from the DB ({e}).")
+        return None
+
+
 def ensure_chrome():
     if is_port_open("127.0.0.1", DEBUG_PORT):
         print("  Chrome already listening on port 9222.")
@@ -197,10 +248,15 @@ def build_url(group: str, type_param: str, season: int, opener: str, as_of: str)
 # ─────────────────────────────────────────────────────────────────────────────
 JS_LEADER_TABLE = """(() => {
 const tables = document.querySelectorAll('table');
+// No row-count threshold here (was >20) -- a date with zero games played as
+// of the cutoff legitimately renders a table with headers and zero (or a
+// couple of header-only) data rows, and that must be distinguishable from
+// "no table at all" (Turnstile still up / page failed to load), not
+// conflated with it.
 const target = Array.from(tables).find(t => {
   const ths = t.querySelectorAll('th');
   const text = Array.from(ths).map(th => th.innerText).join(' ');
-  return t.querySelectorAll('tr').length > 20 && text.includes('Name');
+  return text.includes('Name') && text.includes('Team');
 });
 if (!target) return 'ERROR:_NO_TABLE_FOUND';
 const rows = Array.from(target.querySelectorAll('tr'));
@@ -339,16 +395,35 @@ def main():
 
     if args.season:
         season = args.season
-        opener = f"{season}-01-01"  # safe pre-season anchor; cumulative starts at 0 until Opening Day
-        range_start = date(season, 3, 15)
-        range_end = min(date(season, 11, 15), today - timedelta(days=1))
     elif args.start and args.end:
-        range_start = date.fromisoformat(args.start)
-        range_end = date.fromisoformat(args.end)
-        season = range_start.year
-        opener = f"{season}-01-01"
+        season = date.fromisoformat(args.start).year
     else:
         ap.error("give either --season YYYY or both --start and --end")
+
+    db_opener = get_season_first_game_date(season)
+
+    if args.start:
+        range_start = date.fromisoformat(args.start)
+    elif db_opener:
+        range_start = db_opener
+        print(f"[fetch_fangraphs_daily] season {season} first game date (from DB): {db_opener}")
+    else:
+        ap.error(
+            f"Could not determine season {season}'s first game date from the DB "
+            f"(DATABASE_URL unreachable, or `games` isn't loaded for this season yet). "
+            f"Pass --start explicitly to proceed without the DB lookup."
+        )
+
+    # The FanGraphs cumulative-window anchor (startdate=) must be the TRUE
+    # season opener even if --start restricts the fetch loop to a later
+    # sub-range (e.g. re-fetching just one week) -- otherwise a sub-range
+    # re-run would silently understate every player's cumulative line.
+    opener = (db_opener or range_start).isoformat()
+
+    if args.end:
+        range_end = date.fromisoformat(args.end)
+    else:
+        range_end = min(date(season, 11, 15), today - timedelta(days=1))
 
     if range_end >= today:
         print(f"[fetch_fangraphs_daily] clamping end date {range_end} -> {today - timedelta(days=1)} "
@@ -378,7 +453,8 @@ def main():
         page = context.pages[0] if context.pages else context.new_page()
 
         first_ever = True
-        written, skipped = 0, 0
+        header_confirmed = False
+        written, skipped, empty = 0, 0, 0
 
         for d in dates:
             as_of = d.isoformat()
@@ -388,12 +464,29 @@ def main():
                 skipped += 1
                 continue
 
-            print(f"\n[{as_of}] fetching rate + count tables...")
+            print(f"\n[{as_of}] fetching rate table...")
             rate_url = build_url(args.group, rate_type, season, opener, as_of)
             rate_rows = fetch_table(page, rate_url, first_ever)
             first_ever = False
             time.sleep(REQUEST_DELAY_S)
 
+            # A real table rendered (Turnstile clear, page loaded) but with
+            # zero data rows -- legitimately no games played as-of this date
+            # (early season / off day), NOT an error. Write a 0-row CSV so
+            # the idempotency check above treats it as done, and move on
+            # WITHOUT fetching the count table or running column validation
+            # (there's nothing to validate on an empty table).
+            if len(rate_rows) <= 1:
+                header = rate_rows[0] if rate_rows else ["Name"]
+                print(f"  empty (no games as-of {as_of}) -- writing 0-row marker, skipping.")
+                if not args.dry_run_headers:
+                    with io.open(out_path, "w", newline="", encoding="utf-8") as f:
+                        w = csv.writer(f)
+                        w.writerow(header)
+                    empty += 1
+                continue
+
+            print(f"[{as_of}] fetching count table...")
             count_url = build_url(args.group, COUNT_TYPE, season, opener, as_of)
             count_rows = fetch_table(page, count_url, first_ever)
             time.sleep(REQUEST_DELAY_S)
@@ -402,6 +495,17 @@ def main():
             validate_headers(header, required_rate, f"{as_of} rate")
             k_group = PITCHER_COUNT_K_CANDIDATES if args.group == "pitchers" else HITTER_COUNT_SO_CANDIDATES
             validate_headers(header, required_count, f"{as_of} count", any_of_groups=(k_group,))
+
+            if not header_confirmed:
+                print("\n" + "#" * 70)
+                print(f"  FIRST POPULATED DATE ({as_of}) -- CONFIRM THESE COLUMNS LOOK RIGHT:")
+                print(f"  {header}")
+                print("  The count-stat columns (K/SO, BB, HR, TBF/BF, ...) have never been")
+                print("  confirmed against a live FanGraphs render before -- only the rate")
+                print("  columns were. If K/BB/HR aren't genuinely present above, stop now")
+                print("  (Ctrl+C) and fix COUNT_TYPE at the top of this script.")
+                print("#" * 70 + "\n")
+                header_confirmed = True
 
             if args.dry_run_headers:
                 print(f"\n  Merged header ({len(header)} cols): {header}")
@@ -420,7 +524,8 @@ def main():
         browser.close()
 
     print("\n" + "=" * 70)
-    print(f"  Done. Wrote {written} date file(s), skipped {skipped} already-present date(s).")
+    print(f"  Done. Wrote {written} date file(s), {empty} legitimately-empty date(s), "
+          f"skipped {skipped} already-present date(s).")
     print("  Next: python scripts/load_fangraphs_from_files.py --group "
           f"{args.group} --season {season}")
     print("=" * 70)

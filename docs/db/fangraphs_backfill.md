@@ -22,12 +22,40 @@ One-time per machine: Chrome + the persistent profile at
 `data/chrome-profile` (same one `scripts/mlb_data_refresh.py` already uses)
 must be available. The script launches/reuses it automatically.
 
-**Step 0 — verify the columns before a real run.** FanGraphs' raw
+**The as-of mechanism is confirmed working.** `startdate`/`enddate` +
+`month=1000` + `qual=0` correctly returns each player's cumulative line
+through `enddate`, verified against a live render during the owner's first
+attempt — no further sanity-check of that mechanism is needed.
+
+**Start date is now DB-driven, not hardcoded.** The default fetch range for
+`--season YYYY` starts at the real Opening Day —
+`SELECT min(slate_date) FROM games WHERE year=YYYY AND is_final` — read from
+the local Postgres (`DATABASE_URL`, same default as every other loader), so
+the empty pre-season window is never scraped. If the DB is unreachable (or
+`games` isn't loaded for that season yet), the script does **not** silently
+guess a date — it errors out asking for an explicit `--start`:
+
+```powershell
+# normal case -- DB reachable, range_start resolved automatically
+python scripts/fetch_fangraphs_daily.py --group pitchers --season 2024 --dry-run-headers
+
+# DB unreachable / games not loaded yet -- must give --start explicitly
+python scripts/fetch_fangraphs_daily.py --group pitchers --start 2024-03-20 --end 2024-03-20 --dry-run-headers
+```
+
+`--start`/`--end` still override the loop range when given (e.g. re-fetching
+one week) — the FanGraphs cumulative anchor itself always stays pinned to
+the true DB-discovered season opener regardless, so a partial re-fetch never
+understates a player's cumulative line.
+
+**Step 0 — verify the count-stat columns before a real run.** FanGraphs' raw
 counting-stat preset (`type=8`, used for TBF/IP/K/BB/HR/H/R/ER/HBP or
 PA/AB/H/2B/3B/HR/R/RBI/BB/SO/HBP/SB/CS/SF) has never been rendered by this
 repo before, unlike the rate columns (IP, K/9, BB/9, xFIP, SIERA, K-BB%,
-LD%/GB%/FB%, PA, BB%, K%, wOBA, wRC+), which reuse ids already verified live
-in `scripts/mlb_data_refresh.py`. Run the dry-run first:
+LD%/GB%/FB%, PA, BB%, K%, wOBA, wRC+) and the as-of mechanism itself, both
+already confirmed. Run the dry-run first — it now targets the real,
+DB-discovered season opener (guaranteed non-empty, not an arbitrary/possibly
+empty date):
 
 ```powershell
 python scripts/fetch_fangraphs_daily.py --group pitchers --season 2024 --dry-run-headers
@@ -41,24 +69,22 @@ contains at minimum: `IP, BB, HR` and either `K` or `SO` (pitchers) /
 the actual rendered header is printed too — edit the `COUNT_TYPE` constant
 near the top of `fetch_fangraphs_daily.py` (currently `"8"`) to whatever
 FanGraphs preset id actually renders those columns, then re-run the dry run.
-Every real (non-dry-run) date also re-validates this automatically and
-raises immediately rather than silently writing a bad file, so a mid-range
-drift can't slip through unnoticed.
+Every real (non-dry-run) run also prints this same merged header prominently
+on its first populated date (bracketed by a row of `#`), and every populated
+date re-validates the columns automatically and raises immediately rather
+than silently writing a bad file, so a mid-range drift can't slip through
+unnoticed.
 
 Repeat the dry run for `--group hitters` too — the two groups use separate
 FanGraphs stat pages and the same preset id may not render identically.
 
-**Also sanity-check the as-of mechanism itself** (`month=1000` +
-`startdate`/`enddate`, also unverified against a live render): run the dry
-run against an early date and a late date for the same season (edit
-`--season`/temporarily hardcode a different `range_start` for a second dry
-run, or just eyeball two early real-run files once you have them) and
-confirm a player's `IP`/`PA` is clearly smaller on the early date than the
-late one — if every date shows the same season-final number, `month=1000`
-isn't actually restricting to the `enddate` cutoff and must be fixed before
-trusting any of the data (that would silently leak the whole season into
-every date, which is exactly the leakage bug this whole project exists to
-prevent).
+**Empty dates (off days / no games yet) are handled automatically**, not
+treated as errors: the script writes a 0-row marker CSV and moves on. You'll
+see `empty (no games as-of DATE) -- writing 0-row marker, skipping.` in the
+output — that's expected and only means no games had been played as of that
+cutoff, not a scrape failure. A genuine failure (Turnstile not cleared, page
+didn't load, or a non-empty table missing expected columns) still raises
+loudly and leaves no file, so re-running the same command retries it.
 
 **Step 1 — the real run**, once headers check out:
 
@@ -84,9 +110,13 @@ yesterday — never fetches today/future, since today's games aren't
 necessarily final).
 
 **What to expect on screen:** one block per date —
-`[2024-04-05] fetching rate + count tables...` then
-`  -> data/fangraphs/pitchers/2024-04-05.csv  (### players)`. A final
-summary line: `Wrote N date file(s), skipped M already-present date(s).`
+`[2024-04-05] fetching rate table...` then (if non-empty)
+`[2024-04-05] fetching count table...` then
+`  -> data/fangraphs/pitchers/2024-04-05.csv  (### players)`. Empty dates
+show `empty (no games as-of DATE) -- writing 0-row marker, skipping.`
+instead and skip the count-table request entirely. A final summary line:
+`Wrote N date file(s), M legitimately-empty date(s), skipped K
+already-present date(s).`
 
 **Sanity check the dumps** before handing off to Part 2:
 
