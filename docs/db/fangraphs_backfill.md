@@ -82,13 +82,47 @@ unnoticed.
 Repeat the dry run for `--group hitters` too — the two groups use separate
 FanGraphs stat pages and the same preset id may not render identically.
 
-**Empty dates (off days / no games yet) are handled automatically**, not
-treated as errors: the script writes a 0-row marker CSV and moves on. You'll
-see `empty (no games as-of DATE) -- writing 0-row marker, skipping.` in the
-output — that's expected and only means no games had been played as of that
-cutoff, not a scrape failure. A genuine failure (Turnstile not cleared, page
-didn't load, or a non-empty table missing expected columns) still raises
-loudly and leaves no file, so re-running the same command retries it.
+**Cloudflare challenges are now detected explicitly and never silently
+misread as empty.** An earlier version of this script only checked "did a
+table with 0 rows render" to decide a date had no games — but FanGraphs data
+is *cumulative from the season opener*, so once the loop starts at the real
+Opening Day (see above), **no in-range date can ever legitimately be
+empty**. A real run hit this: dates 2024-04-01 through 04-04 got written as
+"empty" and skipped, even though 2024-03-31 already had 106 pitchers — those
+were Cloudflare challenges misclassified as empty results, and the 0-row
+marker meant those dates silently never got retried.
+
+Fixed: the page is now checked for explicit challenge markers (page title,
+Turnstile iframe, "Verifying you are human" text) *before* the table search,
+and — since no post-opener date can legitimately be empty — a 0-row read on
+or after the season opener is now always treated as a suspected challenge,
+never as "no games." On detection: **no file is written**, the script pauses
+(no timeout, same UX as the very first Turnstile clear) for you to clear it
+by hand, then retries the same date, up to 5 times before giving up loudly
+with nothing written (so a plain re-run retries that date). You'll see:
+
+```
+Possible Cloudflare challenge (attempt 2/6) -- if you see a security check / Turnstile
+in the Chrome window, clear it by hand now.
+Waiting (no timeout) for the results table to render...
+```
+
+A genuinely empty date is now only possible **before** the DB-discovered
+season opener (only reachable if you pass an explicit `--start` earlier than
+Opening Day) — that case alone still writes a trusted 0-row marker CSV
+immediately, no retry needed.
+
+**Delay between requests is now randomized (3–10s)**, not a fixed ~2s, to
+reduce how fingerprintable the request pattern is to Cloudflare.
+
+**Rate and count stay two separate requests, not combined into one.**
+Combining them into a single custom-column (`c,<id>,...`) request was
+considered — it would halve Cloudflare exposure per date — but this repo
+does not have verified custom-column ids for the raw counting stats (only
+the `*_RATE_TYPE` ids are verified), and mixing unverified ids into the same
+request that carries the already-trusted rate columns risks corrupting both
+halves at once instead of just one. Revisit this once/if the counting-stat
+ids get verified individually.
 
 **Step 1 — the real run**, once headers check out:
 
@@ -99,9 +133,10 @@ python scripts/fetch_fangraphs_daily.py --group hitters --season 2024
 
 You'll be prompted once to clear the Turnstile (first page load only — every
 subsequent date reuses that solved session, same persistent-profile pattern
-as `mlb_data_refresh.py`). Two requests per date (rate table + count table),
-~2s polite delay between requests, so a full season (~215 dates) takes a
-while — let it run, it's resumable:
+as `mlb_data_refresh.py`; if a challenge comes back mid-run you'll be
+prompted again, same UX). Two requests per date (rate table + count table),
+a randomized 3–10s delay between requests, so a full season (~215 dates)
+takes a while — let it run, it's resumable:
 
 ```powershell
 # if killed partway, just re-run the same command — already-dumped dates
@@ -116,9 +151,11 @@ necessarily final).
 **What to expect on screen:** one block per date —
 `[2024-04-05] fetching rate table...` then (if non-empty)
 `[2024-04-05] fetching count table...` then
-`  -> data/fangraphs/pitchers/2024-04-05.csv  (### players)`. Empty dates
-show `empty (no games as-of DATE) -- writing 0-row marker, skipping.`
-instead and skip the count-table request entirely. A final summary line:
+`  -> data/fangraphs/pitchers/2024-04-05.csv  (### players)`. A pre-opener
+empty date (only if you overrode `--start` earlier than Opening Day) shows
+`empty (no games as-of DATE, before season opener ...) -- writing 0-row
+marker, skipping.` A challenge shows the "Possible Cloudflare challenge"
+banner above and retries automatically. A final summary line:
 `Wrote N date file(s), M legitimately-empty date(s), skipped K
 already-present date(s).`
 
@@ -128,6 +165,21 @@ already-present date(s).`
 Get-ChildItem data\fangraphs\pitchers | Measure-Object   # should be ~season length
 Get-Content data\fangraphs\pitchers\2024-04-05.csv -TotalCount 3
 ```
+
+**If a run was corrupted by a misclassified challenge before this fix**
+(0-row marker files on dates that should have data, or files whose count
+columns are entirely blank), clean them up before re-fetching — no browser
+needed:
+
+```powershell
+python scripts/fetch_fangraphs_daily.py --group pitchers --season 2024 --repair
+```
+
+This scans `data/fangraphs/pitchers/*.csv`, reports every file it thinks is
+corrupted and why, and asks for confirmation before deleting anything.
+Deleted dates get picked back up automatically the next time you run the
+normal (non-`--repair`) fetch command, since the idempotency check is just
+"does the file exist."
 
 ---
 

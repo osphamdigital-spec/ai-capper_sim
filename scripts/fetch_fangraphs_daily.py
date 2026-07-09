@@ -30,19 +30,33 @@ still override the loop range explicitly when given; the FanGraphs anchor
 itself always uses the true DB-discovered season opener regardless (so a
 partial re-fetch, e.g. just one week, doesn't understate cumulative lines).
 
-Dates with zero games played as of the cutoff (early season / off days) are
-NOT an error -- FanGraphs still renders the results table, just with no data
-rows. Those are detected explicitly, logged, written as a 0-row marker CSV
-(so the idempotent resume treats them as done), and skipped -- distinct from
-a real failure (Turnstile not cleared, page didn't load, or a genuinely
-non-empty table missing expected columns), which still raises loudly and
-leaves no file, so a re-run retries it.
+CLOUDFLARE CHALLENGE HANDLING -- a real Cloudflare/Turnstile interstitial
+(detected explicitly: page title, challenge markers, or the results table
+simply never rendering) is easy to misread as "no games that date" if you
+only check for an empty table -- FanGraphs data is CUMULATIVE from the
+season opener, so once the loop starts at the real first game date (see
+below), NO in-range date can ever legitimately have zero rows. A blocked/
+empty read on or after the season opener is therefore always treated as a
+challenge: this script does NOT write a file, pauses (no timeout) for you to
+clear it by hand in the Chrome window, and retries the same date a bounded
+number of times before giving up loudly with no file written (so a re-run
+retries it). The only date range where a genuinely empty table is trusted as
+real is before the DB-discovered season opener (only reachable if you pass
+an explicit --start earlier than Opening Day).
 
 It does NOT touch the database. It dumps one raw CSV per date to
 data/fangraphs/{group}/{YYYY-MM-DD}.csv and stops. scripts/load_fangraphs_from_files.py
 (no browser, CC-run) reads those files and does the DB work.
 
-Two requests per date (both against the same solved session):
+Two requests per date (both against the same solved session). A single
+combined custom-column ("c,<id>,...") request was considered to halve
+Cloudflare exposure, but this repo does not have verified custom-column ids
+for the raw counting stats (only the rate ids below are verified) -- adding
+unverified ids to the same request that carries the already-trusted rate
+columns risks corrupting both halves instead of just one, so it stays two
+separate requests with the retry/backoff hardening below rather than a
+guessed combination. Revisit if/when the counting-stat ids get verified
+individually the way the rate ids were.
   1. RATE_TYPE   -- season-cumulative rate columns this repo has already
                     verified render correctly (see VERIFIED IDS below):
                     IP, K/9, BB/9, K-BB%, xFIP, SIERA, gmLI, LD%, GB%, FB%
@@ -91,6 +105,12 @@ Usage (PowerShell, from repo root):
     python scripts/fetch_fangraphs_daily.py --group hitters --season 2024
     python scripts/fetch_fangraphs_daily.py --group pitchers --start 2024-04-01 --end 2024-04-07
 
+    # No browser needed -- scans already-dumped CSVs for files corrupted by
+    # a misclassified Cloudflare challenge (0-row markers on a post-opener
+    # date, or files whose count columns are entirely blank) and deletes
+    # them so the next real run re-fetches those dates:
+    python scripts/fetch_fangraphs_daily.py --group pitchers --season 2024 --repair
+
 Re-running is idempotent: any date whose CSV already exists is skipped, so a
 killed/interrupted run just resumes.
 """
@@ -99,6 +119,7 @@ import argparse
 import csv
 import io
 import os
+import random
 import socket
 import subprocess
 import sys
@@ -117,9 +138,22 @@ CHROME_PROFILE.mkdir(parents=True, exist_ok=True)
 CHROME_PATH = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 DEBUG_PORT = 9222
 
-# Polite delay between date requests (seconds). FanGraphs is free-tier
-# scraping etiquette, not a hard rate limit we've hit -- kept conservative.
-REQUEST_DELAY_S = 2.0
+# Randomized delay between requests (seconds) -- a fixed ~2s interval is
+# itself a fingerprint Cloudflare can key a challenge off of; a random
+# range is cheap insurance and was requested after repeated challenges hit
+# a fixed-delay run.
+REQUEST_DELAY_MIN_S = 3.0
+REQUEST_DELAY_MAX_S = 10.0
+
+
+def polite_delay():
+    time.sleep(random.uniform(REQUEST_DELAY_MIN_S, REQUEST_DELAY_MAX_S))
+
+
+# How many times to retry a single date's fetch after a detected challenge
+# (or a suspicious 0-row read on a post-opener date) before giving up loudly
+# with no file written.
+MAX_CHALLENGE_RETRIES = 5
 
 # ── VERIFIED custom-column ids, reused unchanged from mlb_data_refresh.py ──
 PITCHER_RATE_TYPE = "c,13,36,37,47,48,49,62,70,122,217"
@@ -151,6 +185,16 @@ PITCHER_COUNT_TBF_CANDIDATES = ("TBF", "BF")
 REQUIRED_HITTER_RATE_COLS = {"PA", "BB%", "K%", "wOBA", "wRC+"}
 REQUIRED_HITTER_COUNT_COLS = {"PA", "AB", "H", "BB", "HR"}
 HITTER_COUNT_SO_CANDIDATES = ("SO", "K")
+
+# The exact column set the (verified) rate-only request renders -- used by
+# --repair to tell "count columns" apart from rate columns in an already-
+# dumped merged CSV, so it can spot files where every count column came back
+# blank (the signature of a challenge silently corrupting only the count
+# half of a date).
+KNOWN_RATE_COLS_BY_GROUP = {
+    "pitchers": {"#", "Name", "Team", "IP", "K/9", "BB/9", "LD%", "GB%", "FB%", "xFIP", "gmLI", "SIERA", "K-BB%"},
+    "hitters": {"#", "Name", "Team", "PA", "AVG", "BB%", "K%", "OBP", "SLG", "OPS", "wOBA", "wRC+"},
+}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -262,12 +306,35 @@ def build_url(group: str, type_param: str, season: int, opener: str, as_of: str)
 # Extraction
 # ─────────────────────────────────────────────────────────────────────────────
 JS_LEADER_TABLE = """(() => {
+// Explicit Cloudflare/Turnstile challenge detection, checked BEFORE the
+// generic table search -- a challenge interstitial can otherwise be
+// misread as "table not found" (ambiguous with a real page failure) or,
+// worse, a stray unrelated table on the challenge page can coincidentally
+// match the loose Name/Team header check below and get misread as a
+// legitimately-empty results table.
+const title = (document.title || '');
+const bodyText = document.body ? document.body.innerText.slice(0, 800) : '';
+const hasChallengeMarkup = !!(
+  document.querySelector('iframe[src*="challenges.cloudflare.com"]') ||
+  document.querySelector('#cf-challenge-running') ||
+  document.querySelector('.cf-turnstile') ||
+  document.querySelector('#challenge-form')
+);
+if (title.includes('Just a moment') ||
+    bodyText.includes('Verifying you are human') ||
+    bodyText.includes('Checking your browser') ||
+    hasChallengeMarkup) {
+  return 'ERROR:_CHALLENGE';
+}
+
 const tables = document.querySelectorAll('table');
 // No row-count threshold here (was >20) -- a date with zero games played as
 // of the cutoff legitimately renders a table with headers and zero (or a
-// couple of header-only) data rows, and that must be distinguishable from
-// "no table at all" (Turnstile still up / page failed to load), not
-// conflated with it.
+// couple of header-only) data rows on dates before the season opener, and
+// that must be distinguishable from "no table at all" (page failed to
+// load), not conflated with it. (Post-opener 0-row reads are handled in
+// Python -- see MAX_CHALLENGE_RETRIES -- since cumulative data can never be
+// empty once the season has started.)
 const target = Array.from(tables).find(t => {
   const ths = t.querySelectorAll('th');
   const text = Array.from(ths).map(th => th.innerText).join(' ');
@@ -295,14 +362,20 @@ def safe_evaluate(page, js_code):
     return "ERROR:_NO_TABLE_FOUND"
 
 
+_WAIT_SENTINELS = ("ERROR:_NO_TABLE_FOUND", "ERROR:_CHALLENGE")
+
+
 def wait_for_table(page, timeout_ms):
+    """Poll until the JS returns real table text, or a sentinel (challenge
+    detected / no table found) once the timeout elapses. Both sentinels mean
+    "not ready" during polling -- the caller decides what to do about it."""
     start = time.time()
     while (time.time() - start) * 1000 < timeout_ms:
         result = safe_evaluate(page, JS_LEADER_TABLE)
-        if result != "ERROR:_NO_TABLE_FOUND":
+        if result not in _WAIT_SENTINELS:
             return result
         time.sleep(0.5)
-    return "ERROR:_NO_TABLE_FOUND"
+    return safe_evaluate(page, JS_LEADER_TABLE)  # one last read for the final verdict
 
 
 def tsv_to_rows(raw: str):
@@ -311,27 +384,65 @@ def tsv_to_rows(raw: str):
     return [l.split("\t") for l in lines]
 
 
-def fetch_table(page, url: str, first_ever: bool):
-    """Navigate and pull the leaderboard table. `first_ever` triggers the
-    one-time Turnstile pause (infinite wait for the human to clear it) --
-    every subsequent call reuses the already-solved session and just waits
-    on the results table like normal page-load latency."""
-    page.goto(url, wait_until="load", timeout=60000)
-    time.sleep(1.5)
+def fetch_leaderboard(page, url: str, allow_legit_empty: bool):
+    """Navigate and pull the leaderboard table, with Cloudflare-challenge
+    detection and retry baked in.
 
-    if first_ever:
-        print("\n" + "=" * 70)
-        print("  FIRST LOAD -- if you see a Cloudflare security check / Turnstile,")
-        print("  clear it by hand in the Chrome window now.")
-        print("  This script will wait (no timeout) until the results table renders.")
-        print("=" * 70 + "\n")
-        raw = wait_for_table(page, timeout_ms=24 * 60 * 60 * 1000)  # effectively unbounded
-    else:
+    A challenge (explicit markers, or the table simply never rendering) and
+    a post-opener 0-row read are both treated the same way: don't write
+    anything, pause with an UNBOUNDED wait for the owner to clear it by hand
+    (identical UX whether this is the very first request of the run or a
+    mid-run re-challenge), then retry the SAME url. Up to MAX_CHALLENGE_RETRIES
+    retries; beyond that, raise loudly with nothing written so a re-run of
+    the whole script retries this date.
+
+    allow_legit_empty=True is the one case where a 0-row table is trusted
+    at face value without any retry -- only used for dates strictly before
+    the DB-discovered season opener, where "no games yet" is really true.
+    """
+    for attempt in range(1, MAX_CHALLENGE_RETRIES + 2):  # 1 initial try + retries
+        page.goto(url, wait_until="load", timeout=60000)
+        time.sleep(1.5)
+
         raw = wait_for_table(page, timeout_ms=60000)
 
-    if raw == "ERROR:_NO_TABLE_FOUND":
-        raise RuntimeError(f"Table never rendered for {url}")
-    return tsv_to_rows(raw)
+        if raw in _WAIT_SENTINELS:
+            if attempt > MAX_CHALLENGE_RETRIES:
+                raise RuntimeError(
+                    f"Gave up after {MAX_CHALLENGE_RETRIES} retries -- the results table "
+                    f"never rendered for {url} (Cloudflare challenge or a genuine page "
+                    f"failure). No file written; re-run to retry this date."
+                )
+            print("\n" + "=" * 70)
+            print(f"  Possible Cloudflare challenge (attempt {attempt}/{MAX_CHALLENGE_RETRIES + 1}) -- "
+                  "if you see a security check / Turnstile")
+            print("  in the Chrome window, clear it by hand now.")
+            print("  Waiting (no timeout) for the results table to render...")
+            print("=" * 70 + "\n")
+            raw = wait_for_table(page, timeout_ms=24 * 60 * 60 * 1000)  # effectively unbounded
+            if raw in _WAIT_SENTINELS:
+                continue  # still stuck even after the unbounded wait -- retry with a fresh navigation
+            rows = tsv_to_rows(raw)
+        else:
+            rows = tsv_to_rows(raw)
+
+        if len(rows) <= 1 and not allow_legit_empty:
+            if attempt > MAX_CHALLENGE_RETRIES:
+                raise RuntimeError(
+                    f"Gave up after {MAX_CHALLENGE_RETRIES} retries -- {url} kept rendering "
+                    f"0 data rows on a date on/after the season opener, where that's "
+                    f"impossible for cumulative data (this is almost certainly a "
+                    f"misclassified Cloudflare challenge, not a real empty result). "
+                    f"No file written; re-run to retry this date."
+                )
+            print(f"  0 data rows on a post-opener date (attempt {attempt}/{MAX_CHALLENGE_RETRIES + 1}) "
+                  f"-- likely a misclassified Cloudflare challenge, not a real empty result. Retrying...")
+            polite_delay()
+            continue
+
+        return rows
+
+    raise RuntimeError(f"Unreachable retry exhaustion for {url}")
 
 
 def merge_rate_and_count(rate_rows, count_rows, key_cols=("Name", "Team")):
@@ -387,6 +498,71 @@ def validate_headers(header, required_cols, label, any_of_groups=()):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# --repair -- no browser needed. Scans already-dumped CSVs for files
+# corrupted by a misclassified Cloudflare challenge under the OLD logic
+# (0-row marker written for a post-opener date, or a merged file whose count
+# columns came back entirely blank) and deletes them so the next real run
+# re-fetches those dates for real.
+# ─────────────────────────────────────────────────────────────────────────────
+def scan_bad_files(group: str, season: int, db_opener):
+    known = KNOWN_RATE_COLS_BY_GROUP[group]
+    out_dir = OUT_DIR / group
+    bad = []
+    if not out_dir.exists():
+        return bad
+    for path in sorted(out_dir.glob(f"{season}-*.csv")):
+        try:
+            d = date.fromisoformat(path.stem)
+        except ValueError:
+            continue
+        with open(path, encoding="utf-8", newline="") as f:
+            rows = list(csv.reader(f))
+        if not rows:
+            bad.append((path, "file is empty"))
+            continue
+        header, body = rows[0], rows[1:]
+
+        if db_opener and d >= db_opener and len(body) == 0:
+            bad.append((path, "0-row marker on a post-opener date (impossible for cumulative data)"))
+            continue
+
+        extra_cols = [c for c in header if c not in known]
+        if extra_cols and body:
+            idxs = [header.index(c) for c in extra_cols]
+            all_blank = all(all((row[i].strip() == "" if i < len(row) else True) for i in idxs) for row in body)
+            if all_blank:
+                bad.append((path, f"count columns entirely blank: {extra_cols}"))
+    return bad
+
+
+def run_repair(group: str, season: int):
+    db_opener = get_season_first_game_date(season)
+    if not db_opener:
+        print(f"[repair] WARNING: couldn't confirm season {season}'s opener from the DB -- "
+              f"the '0-row marker on a post-opener date' check will be skipped (still checks "
+              f"for blank count columns).")
+
+    bad = scan_bad_files(group, season, db_opener)
+    if not bad:
+        print(f"[repair] {group}/{season}: nothing to repair.")
+        return 0
+
+    print(f"[repair] {group}/{season}: {len(bad)} file(s) look corrupted by a misclassified "
+          f"Cloudflare challenge:")
+    for path, reason in bad:
+        print(f"  {path.relative_to(REPO_ROOT)}  -- {reason}")
+
+    if input(f"\nDelete these {len(bad)} file(s) so they get re-fetched? [y/N]: ").strip().lower() != "y":
+        print("[repair] aborted, nothing deleted.")
+        return 0
+
+    for path, _ in bad:
+        path.unlink()
+    print(f"[repair] deleted {len(bad)} file(s). Re-run the normal fetch command to re-fetch them.")
+    return 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Main
 # ─────────────────────────────────────────────────────────────────────────────
 def daterange(start: date, end: date):
@@ -404,6 +580,10 @@ def main():
     ap.add_argument("--end", help="YYYY-MM-DD (with --start)")
     ap.add_argument("--dry-run-headers", action="store_true",
                      help="Fetch exactly one date, print the merged column headers, write nothing.")
+    ap.add_argument("--repair", action="store_true",
+                     help="No browser: scan already-dumped CSVs for challenge-corrupted files "
+                          "(0-row marker on a post-opener date, or all-blank count columns) and "
+                          "delete them so a re-run re-fetches those dates. Reports before deleting.")
     args = ap.parse_args()
 
     today = date.today()
@@ -414,6 +594,9 @@ def main():
         season = date.fromisoformat(args.start).year
     else:
         ap.error("give either --season YYYY or both --start and --end")
+
+    if args.repair:
+        return run_repair(args.group, season)
 
     db_opener = get_season_first_game_date(season)
 
@@ -467,7 +650,6 @@ def main():
         context = browser.contexts[0] if browser.contexts else browser.new_context()
         page = context.pages[0] if context.pages else context.new_page()
 
-        first_ever = True
         header_confirmed = False
         written, skipped, empty = 0, 0, 0
 
@@ -479,21 +661,26 @@ def main():
                 skipped += 1
                 continue
 
+            # Only a date strictly before the true, DB-discovered season
+            # opener can legitimately have zero rows (cumulative data can't
+            # go backwards to empty once the season has started) -- and that
+            # sub-opener case is only reachable via an explicit --start
+            # earlier than Opening Day. Everything else treats a 0-row read
+            # as a suspected challenge and retries instead of trusting it.
+            allow_legit_empty = bool(db_opener) and d < db_opener
+
             print(f"\n[{as_of}] fetching rate table...")
             rate_url = build_url(args.group, rate_type, season, opener, as_of)
-            rate_rows = fetch_table(page, rate_url, first_ever)
-            first_ever = False
-            time.sleep(REQUEST_DELAY_S)
+            rate_rows = fetch_leaderboard(page, rate_url, allow_legit_empty)
 
-            # A real table rendered (Turnstile clear, page loaded) but with
-            # zero data rows -- legitimately no games played as-of this date
-            # (early season / off day), NOT an error. Write a 0-row CSV so
-            # the idempotency check above treats it as done, and move on
-            # WITHOUT fetching the count table or running column validation
-            # (there's nothing to validate on an empty table).
             if len(rate_rows) <= 1:
+                # Only reachable when allow_legit_empty was True -- a real
+                # pre-opener empty date. fetch_leaderboard already retried
+                # (and raised) any post-opener 0-row read as a challenge, so
+                # reaching here is trusted.
                 header = rate_rows[0] if rate_rows else ["Name"]
-                print(f"  empty (no games as-of {as_of}) -- writing 0-row marker, skipping.")
+                print(f"  empty (no games as-of {as_of}, before season opener {db_opener}) "
+                      f"-- writing 0-row marker, skipping.")
                 if not args.dry_run_headers:
                     with io.open(out_path, "w", newline="", encoding="utf-8") as f:
                         w = csv.writer(f)
@@ -501,10 +688,12 @@ def main():
                     empty += 1
                 continue
 
+            polite_delay()
+
             print(f"[{as_of}] fetching count table...")
             count_url = build_url(args.group, COUNT_TYPE, season, opener, as_of)
-            count_rows = fetch_table(page, count_url, first_ever)
-            time.sleep(REQUEST_DELAY_S)
+            count_rows = fetch_leaderboard(page, count_url, allow_legit_empty=False)
+            polite_delay()
 
             header, rows = merge_rate_and_count(rate_rows, count_rows)
             validate_headers(header, required_rate, f"{as_of} rate")
