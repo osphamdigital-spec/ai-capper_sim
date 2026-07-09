@@ -49,16 +49,19 @@ the true DB-discovered season opener regardless, so a partial re-fetch never
 understates a player's cumulative line.
 
 **Step 0 — verify the count-stat columns before a real run.** FanGraphs' raw
-counting-stat preset (`type=8`, used for TBF/IP/K/BB/HR/H/R/ER/HBP or
-PA/AB/H/2B/3B/HR/R/RBI/BB/SO/HBP/SB/CS/SF) has never been rendered by this
-repo before, unlike the rate columns (IP, K/9, BB/9, xFIP, SIERA, K-BB%,
+counting-stat preset — currently `COUNT_TYPE = "0"` (FanGraphs' Standard
+preset: TBF/IP/K/BB/HR/H/R/ER/HBP or PA/AB/H/2B/3B/HR/R/RBI/BB/SO/HBP/SB/
+CS/SF) — is still not confirmed against a live render. `type="8"` was tried
+first and is CONFIRMED WRONG: the owner's first `--dry-run-headers` showed
+it silently falls back to FanGraphs' Dashboard view (rates + WAR, no raw
+counts — W/L/SV/G/GS and ERA/FIP/WAR came through but no TBF/K/BB/HR/H/R/ER
+anywhere), unlike the rate columns (IP, K/9, BB/9, xFIP, SIERA, K-BB%,
 LD%/GB%/FB%, PA, BB%, K%, wOBA, wRC+) and the as-of mechanism itself, both
-already confirmed. Run the dry-run first — it now targets the real,
-DB-discovered season opener (guaranteed non-empty, not an arbitrary/possibly
-empty date):
+already confirmed working. Run the dry-run again with the corrected preset:
 
 ```powershell
 python scripts/fetch_fangraphs_daily.py --group pitchers --season 2024 --dry-run-headers
+python scripts/fetch_fangraphs_daily.py --group hitters --season 2024 --dry-run-headers
 ```
 
 This fetches exactly one date, prints the merged column headers, and writes
@@ -66,13 +69,14 @@ nothing. Clear the Turnstile when the Chrome window shows it (the script
 waits indefinitely — no need to rush). Confirm the printed header list
 contains at minimum: `IP, BB, HR` and either `K` or `SO` (pitchers) /
 `PA, AB, H, BB, HR` and either `SO` or `K` (hitters). If any are missing,
-the actual rendered header is printed too — edit the `COUNT_TYPE` constant
-near the top of `fetch_fangraphs_daily.py` (currently `"8"`) to whatever
-FanGraphs preset id actually renders those columns, then re-run the dry run.
-Every real (non-dry-run) run also prints this same merged header prominently
-on its first populated date (bracketed by a row of `#`), and every populated
-date re-validates the columns automatically and raises immediately rather
-than silently writing a bad file, so a mid-range drift can't slip through
+the actual rendered header is printed too — if `"0"` is *also* wrong, don't
+guess a third preset number; switch `COUNT_TYPE` to the `"c,<id>,<id>,..."`
+custom-column form the `*_RATE_TYPE` constants already use successfully,
+with explicit ids for each counting stat verified one at a time. Every real
+(non-dry-run) run also prints this same merged header prominently on its
+first populated date (bracketed by a row of `#`), and every populated date
+re-validates the columns automatically and raises immediately rather than
+silently writing a bad file, so a mid-range drift can't slip through
 unnoticed.
 
 Repeat the dry run for `--group hitters` too — the two groups use separate

@@ -60,24 +60,30 @@ hitters) are NOT a guess -- they're the exact ids already live and validated
 in scripts/mlb_data_refresh.py (see its validate_pitchers / validate_splits
 header assertions), reused here unchanged.
 
-STILL UNVERIFIED -- COUNT_TYPE uses FanGraphs' "type=8" Standard-stats
-preset, which is the commonly documented FanGraphs leaderboard preset for
-raw counting stats, but this repo has never rendered it before, so it has
-not been eyeballed against a live page the way the as-of mechanism and rate
-ids above have. Run with --dry-run-headers FIRST (fetches exactly one date
--- the real, DB-discovered season opener, guaranteed non-empty -- prints the
-resulting column headers, writes nothing) and confirm TBF/IP/K/BB/HR
-(pitchers) or PA/AB/H/BB/SO/HR (hitters) are actually present before doing a
-real range. If they're not, the COUNT_TYPE constant below is the one thing
-to fix -- everything downstream (extraction, CSV shape, part 2's loader) is
-agnostic to exactly which ids produced the columns, since it reads by header
-name. Every populated date this script writes still gets validated against
+STILL UNVERIFIED -- COUNT_TYPE = "0" is FanGraphs' Standard counting-stat
+preset. type="8" was tried first (per this repo's earlier attempt) and
+CONFIRMED WRONG by the owner's first --dry-run-headers: it silently rendered
+FanGraphs' Dashboard view (rates + WAR, no raw counts at all) instead of a
+counting-stat set -- the give-away was seeing W/L/SV/G/GS and ERA/FIP/WAR
+with no TBF/K/BB/HR/H/R/ER anywhere in the merged header. type="0" has not
+yet been confirmed the same way. Run with --dry-run-headers FIRST (fetches
+exactly one date -- the real, DB-discovered season opener, guaranteed
+non-empty -- prints the resulting column headers, writes nothing) and
+confirm TBF/IP/K/BB/HR (pitchers) or PA/AB/H/BB/SO/HR (hitters) are actually
+present before doing a real range. If "0" is ALSO wrong, don't guess a third
+preset number -- switch COUNT_TYPE to the "c,<id>,<id>,..." custom-column
+form the *_RATE_TYPE constants above already use successfully, with
+explicit ids for each counting stat (verified one at a time, the same way
+the rate ids were). Everything downstream (extraction, CSV shape, part 2's
+loader) is agnostic to exactly which ids/preset produced the columns, since
+it reads by header name -- only the COUNT_TYPE constant needs to change.
+Every populated date this script writes still gets validated against
 REQUIRED_{PITCHER,HITTER}_COLS and will raise loudly (not write a partial/
 wrong file) if a column silently disappears mid-range -- e.g. FanGraphs
 changing a preset -- rather than fabricate the rest of the season quietly.
 The FIRST populated (non-empty) date of every real run also prints its full
 merged header prominently, precisely because COUNT_TYPE has still only ever
-been exercised by the owner manually, never end-to-end by this script.
+been exercised manually / via dry run, never end-to-end by a real run.
 
 Usage (PowerShell, from repo root):
     python scripts/fetch_fangraphs_daily.py --group pitchers --dry-run-headers --season 2024
@@ -122,7 +128,16 @@ HITTER_RATE_TYPE = "c,6,23,34,35,37,38,39,50,61"
 #                     PA AVG BB% K% OBP SLG OPS wOBA wRC+
 
 # ── UNVERIFIED preset -- confirm with --dry-run-headers, see module docstring ──
-COUNT_TYPE = "8"  # FanGraphs "Standard" counting-stat preset
+# type=8 was tried first and confirmed WRONG (owner's first dry run): it
+# renders FanGraphs' Dashboard view (rates + WAR, no raw counts) instead of
+# a counting-stat set. type=0 is FanGraphs' Standard preset (raw counting
+# totals: W/L/ERA/G/GS/IP/TBF/H/R/ER/HR/BB/SO for pitchers;
+# G/PA/AB/H/2B/3B/HR/R/RBI/BB/SO/SB/CS for hitters) -- still needs a
+# --dry-run-headers confirmation before a real run, same as type=8 did.
+# If this is ALSO wrong, don't guess a third preset number -- switch to the
+# "c,<id>,<id>,..." custom-column form the verified *_RATE_TYPE constants
+# above already use successfully, with explicit ids for each counting stat.
+COUNT_TYPE = "0"  # FanGraphs "Standard" counting-stat preset
 
 REQUIRED_PITCHER_RATE_COLS = {"IP", "K/9", "BB/9", "K-BB%", "xFIP", "SIERA", "LD%", "GB%", "FB%"}
 # TBF and strikeouts-column NAME are the actually-unverified part of the count
