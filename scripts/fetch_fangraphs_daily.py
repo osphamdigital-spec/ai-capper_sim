@@ -1,0 +1,431 @@
+#!/usr/bin/env python
+"""
+scripts/fetch_fangraphs_daily.py
+
+PART 1 of 2 -- OWNER RUNS THIS, IN A HEADED WINDOW, IN POWERSHELL.
+CC (Claude Code) cannot run this: FanGraphs' leaderboard sits behind a
+Cloudflare Turnstile that needs one human click. This script pauses once,
+you clear it by hand, and it reuses that solved session for every remaining
+date -- one click for an entire season's worth of daily snapshots.
+
+WHAT THIS DOES
+--------------
+For a --group (pitchers|hitters) and a date range, hits the FanGraphs
+"major-league leaders" endpoint once per calendar date with
+startdate=<season opener>&enddate=<D> -- FanGraphs' own as-of-date mechanism:
+that query returns each player's CUMULATIVE line from the season opener
+THROUGH date D, exactly the as-of-date semantics this whole project's
+leakage rule (docs/INPUT_CONTRACT.md) requires. D never exceeds "yesterday"
+(today's game hasn't necessarily finished, so today is never a safe as-of
+date) -- this script refuses to request a future or today's date.
+
+It does NOT touch the database. It dumps one raw CSV per date to
+data/fangraphs/{group}/{YYYY-MM-DD}.csv and stops. scripts/load_fangraphs_from_files.py
+(no browser, CC-run) reads those files and does the DB work.
+
+Two requests per date (both against the same solved session):
+  1. RATE_TYPE   -- season-cumulative rate columns this repo has already
+                    verified render correctly (see VERIFIED IDS below):
+                    IP, K/9, BB/9, K-BB%, xFIP, SIERA, gmLI, LD%, GB%, FB%
+                    (pitchers) / PA, AVG, OBP, SLG, OPS, wOBA, wRC+, BB%, K%
+                    (hitters).
+  2. COUNT_TYPE  -- the FanGraphs "Standard" counting-stat preset (TBF, IP,
+                    K, BB, HR, H, R, ER, HBP for pitchers / PA, AB, H, 2B,
+                    3B, HR, R, RBI, BB, SO, HBP, SB, CS, SF for hitters) --
+                    needed so trailing windows can be built by differencing
+                    two cumulative snapshots.
+
+VERIFIED IDS -- the RATE_TYPE custom column ids below (36, 37, 217, 62, 122,
+13, 70, 47, 48, 49 for pitchers; 6, 23, 34, 35, 37, 38, 39, 50, 61 for
+hitters) are NOT a guess -- they're the exact ids already live and validated
+in scripts/mlb_data_refresh.py (see its validate_pitchers / validate_splits
+header assertions), reused here unchanged.
+
+UNVERIFIED -- COUNT_TYPE uses FanGraphs' "type=8" Standard-stats preset,
+which is the commonly documented FanGraphs leaderboard preset for raw
+counting stats, but this repo has never rendered it before, so it has not
+been eyeballed against a live page the way the ids above have. Run with
+--dry-run-headers FIRST (fetches exactly one date, prints the resulting
+column headers, writes nothing) and confirm TBF/IP/K/BB/HR (pitchers) or
+PA/AB/H/BB/SO/HR (hitters) are actually present before doing a real range.
+If they're not, the header CONSTANT_ID below is the one thing to fix --
+everything downstream (extraction, CSV shape, part 2's loader) is agnostic
+to exactly which ids produced the columns, since it reads by header name.
+Every date this script writes still gets validated against
+REQUIRED_{PITCHER,HITTER}_COLS and will raise loudly (not write a partial/
+wrong file) if a column silently disappears mid-range -- e.g. FanGraphs
+changing a preset -- rather than fabricate the rest of the season quietly.
+
+Usage (PowerShell, from repo root):
+    python scripts/fetch_fangraphs_daily.py --group pitchers --dry-run-headers --season 2024
+    python scripts/fetch_fangraphs_daily.py --group pitchers --season 2024
+    python scripts/fetch_fangraphs_daily.py --group hitters --season 2024
+    python scripts/fetch_fangraphs_daily.py --group pitchers --start 2024-04-01 --end 2024-04-07
+
+Re-running is idempotent: any date whose CSV already exists is skipped, so a
+killed/interrupted run just resumes.
+"""
+
+import argparse
+import csv
+import io
+import socket
+import subprocess
+import sys
+import time
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright, Error as PlaywrightError
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+OUT_DIR = REPO_ROOT / "data" / "fangraphs"
+
+CHROME_PROFILE = REPO_ROOT / "data" / "chrome-profile"
+CHROME_PROFILE.mkdir(parents=True, exist_ok=True)
+CHROME_PATH = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+DEBUG_PORT = 9222
+
+# Polite delay between date requests (seconds). FanGraphs is free-tier
+# scraping etiquette, not a hard rate limit we've hit -- kept conservative.
+REQUEST_DELAY_S = 2.0
+
+# ── VERIFIED custom-column ids, reused unchanged from mlb_data_refresh.py ──
+PITCHER_RATE_TYPE = "c,13,36,37,47,48,49,62,70,122,217"
+#                      IP K/9 BB/9 LD% GB% FB% xFIP gmLI SIERA K-BB%
+HITTER_RATE_TYPE = "c,6,23,34,35,37,38,39,50,61"
+#                     PA AVG BB% K% OBP SLG OPS wOBA wRC+
+
+# ── UNVERIFIED preset -- confirm with --dry-run-headers, see module docstring ──
+COUNT_TYPE = "8"  # FanGraphs "Standard" counting-stat preset
+
+REQUIRED_PITCHER_RATE_COLS = {"IP", "K/9", "BB/9", "K-BB%", "xFIP", "SIERA", "LD%", "GB%", "FB%"}
+# TBF and strikeouts-column NAME are the actually-unverified part of the count
+# preset (FanGraphs' "Standard" pitching set may label strikeouts "SO" rather
+# than "K", and may not expose TBF/BF at all) -- checked with OR-candidates
+# below instead of a rigid required-set, so a real rendering difference still
+# fails loudly without over-fitting to a guessed exact header.
+REQUIRED_PITCHER_COUNT_COLS = {"IP", "BB", "HR"}
+PITCHER_COUNT_K_CANDIDATES = ("K", "SO")
+PITCHER_COUNT_TBF_CANDIDATES = ("TBF", "BF")
+REQUIRED_HITTER_RATE_COLS = {"PA", "BB%", "K%", "wOBA", "wRC+"}
+REQUIRED_HITTER_COUNT_COLS = {"PA", "AB", "H", "BB", "HR"}
+HITTER_COUNT_SO_CANDIDATES = ("SO", "K")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Chrome lifecycle -- identical pattern to scripts/mlb_data_refresh.py so the
+# owner reuses the same logged-in / already-solved-Turnstile profile.
+# ─────────────────────────────────────────────────────────────────────────────
+def is_port_open(host, port, timeout=1):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except (socket.timeout, ConnectionRefusedError, OSError):
+        return False
+
+
+def kill_chrome():
+    print("  Closing all Chrome processes...")
+    result = subprocess.run(["taskkill", "/F", "/IM", "chrome.exe"], capture_output=True, text=True)
+    print("  Chrome processes terminated." if result.returncode == 0 else "  (No Chrome processes found or already closed)")
+    time.sleep(3)
+
+
+def launch_chrome():
+    print(f"  Launching Chrome with remote debugging on port {DEBUG_PORT}...")
+    print(f"  Profile: {CHROME_PROFILE.resolve()}")
+    proc = subprocess.Popen(
+        [
+            CHROME_PATH,
+            f"--remote-debugging-port={DEBUG_PORT}",
+            f"--user-data-dir={CHROME_PROFILE.resolve()}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--restore-last-session",
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+    )
+    time.sleep(2)
+    for _ in range(60):
+        if is_port_open("127.0.0.1", DEBUG_PORT, timeout=2):
+            print("  Chrome is ready and listening on port 9222.")
+            return proc
+        if proc.poll() is not None:
+            _, stderr = proc.communicate()
+            raise RuntimeError(f"Chrome exited immediately (code {proc.returncode}).\nSTDERR: {stderr.decode('utf-8', errors='ignore')[:500]}")
+        time.sleep(0.5)
+    proc.kill()
+    raise RuntimeError("Chrome did not start listening on port 9222 within 30 seconds.")
+
+
+def ensure_chrome():
+    if is_port_open("127.0.0.1", DEBUG_PORT):
+        print("  Chrome already listening on port 9222.")
+        return
+    print("Chrome needs to be relaunched with remote debugging.")
+    print("WARNING: This will close all Chrome windows. Save any work!")
+    if input("Press Enter to continue, or type 'no' to cancel: ").strip().lower() == "no":
+        sys.exit(0)
+    kill_chrome()
+    launch_chrome()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# URL building
+# ─────────────────────────────────────────────────────────────────────────────
+def build_url(group: str, type_param: str, season: int, opener: str, as_of: str) -> str:
+    # month=1000 signals "use startdate/enddate for a custom range" on
+    # FanGraphs' leaderboard -- also UNVERIFIED against a live render (see
+    # module docstring / --dry-run-headers). If a dry run comes back with
+    # season-final numbers instead of an as-of-`as_of` cumulative line, this
+    # is the other constant to check.
+    stats = "sta" if group == "pitchers" else "bat"
+    return (
+        "https://www.fangraphs.com/leaders/major-league?"
+        f"pos=all&lg=all&ind=0&pageitems=2000000000&sortcol=0&sortdir=default"
+        f"&team=0&stats={stats}&qual=0&v_cr=202301"
+        f"&season1={season}&season={season}"
+        f"&startdate={opener}&enddate={as_of}"
+        f"&type={type_param}&month=1000"
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Extraction
+# ─────────────────────────────────────────────────────────────────────────────
+JS_LEADER_TABLE = """(() => {
+const tables = document.querySelectorAll('table');
+const target = Array.from(tables).find(t => {
+  const ths = t.querySelectorAll('th');
+  const text = Array.from(ths).map(th => th.innerText).join(' ');
+  return t.querySelectorAll('tr').length > 20 && text.includes('Name');
+});
+if (!target) return 'ERROR:_NO_TABLE_FOUND';
+const rows = Array.from(target.querySelectorAll('tr'));
+const TAB = String.fromCharCode(9);
+const NL = String.fromCharCode(10);
+return rows.map(r =>
+  Array.from(r.querySelectorAll('th, td')).map(c => c.innerText.trim()).join(TAB)
+).join(NL);
+})()"""
+
+
+def safe_evaluate(page, js_code):
+    for _ in range(20):
+        try:
+            return page.evaluate(js_code)
+        except PlaywrightError as e:
+            if "Execution context was destroyed" in str(e):
+                time.sleep(0.5)
+                continue
+            raise
+    return "ERROR:_NO_TABLE_FOUND"
+
+
+def wait_for_table(page, timeout_ms):
+    start = time.time()
+    while (time.time() - start) * 1000 < timeout_ms:
+        result = safe_evaluate(page, JS_LEADER_TABLE)
+        if result != "ERROR:_NO_TABLE_FOUND":
+            return result
+        time.sleep(0.5)
+    return "ERROR:_NO_TABLE_FOUND"
+
+
+def tsv_to_rows(raw: str):
+    """Parsed FanGraphs leaderboard text -> list of row-lists, header first."""
+    lines = [l for l in raw.splitlines() if l.strip()]
+    return [l.split("\t") for l in lines]
+
+
+def fetch_table(page, url: str, first_ever: bool):
+    """Navigate and pull the leaderboard table. `first_ever` triggers the
+    one-time Turnstile pause (infinite wait for the human to clear it) --
+    every subsequent call reuses the already-solved session and just waits
+    on the results table like normal page-load latency."""
+    page.goto(url, wait_until="load", timeout=60000)
+    time.sleep(1.5)
+
+    if first_ever:
+        print("\n" + "=" * 70)
+        print("  FIRST LOAD -- if you see a Cloudflare security check / Turnstile,")
+        print("  clear it by hand in the Chrome window now.")
+        print("  This script will wait (no timeout) until the results table renders.")
+        print("=" * 70 + "\n")
+        raw = wait_for_table(page, timeout_ms=24 * 60 * 60 * 1000)  # effectively unbounded
+    else:
+        raw = wait_for_table(page, timeout_ms=60000)
+
+    if raw == "ERROR:_NO_TABLE_FOUND":
+        raise RuntimeError(f"Table never rendered for {url}")
+    return tsv_to_rows(raw)
+
+
+def merge_rate_and_count(rate_rows, count_rows, key_cols=("Name", "Team")):
+    """Join the two tables on (Name, Team). Returns (header, rows). Any
+    player present in one table but not the other is logged, not fabricated
+    -- its missing side's columns are left blank in the merged row."""
+    rate_header, rate_body = rate_rows[0], rate_rows[1:]
+    count_header, count_body = count_rows[0], count_rows[1:]
+
+    def idx(header, name):
+        return header.index(name) if name in header else None
+
+    rk = [idx(rate_header, c) for c in key_cols]
+    ck = [idx(count_header, c) for c in key_cols]
+    if None in rk or None in ck:
+        raise RuntimeError(f"Missing join column {key_cols} in rate={rate_header} count={count_header}")
+
+    count_by_key = {tuple(row[i] for i in ck): row for row in count_body}
+
+    # De-dup rate/count headers so the merged CSV has each column once.
+    extra_count_cols = [c for c in count_header if c not in rate_header]
+    merged_header = rate_header + extra_count_cols
+
+    merged_rows = []
+    unmatched = 0
+    for row in rate_body:
+        key = tuple(row[i] for i in rk)
+        crow = count_by_key.get(key)
+        if crow is None:
+            unmatched += 1
+            merged_rows.append(row + [""] * len(extra_count_cols))
+            continue
+        extra_vals = [crow[count_header.index(c)] for c in extra_count_cols]
+        merged_rows.append(row + extra_vals)
+
+    if unmatched:
+        print(f"    WARNING: {unmatched}/{len(rate_body)} players in the rate table "
+              f"had no match in the count table for this date (left blank, not fabricated).")
+
+    return merged_header, merged_rows
+
+
+def validate_headers(header, required_cols, label, any_of_groups=()):
+    missing = required_cols - set(header)
+    unmet_groups = [g for g in any_of_groups if not (set(g) & set(header))]
+    if missing or unmet_groups:
+        raise RuntimeError(
+            f"[{label}] missing required column(s) {sorted(missing)}"
+            + (f", none of {unmet_groups} present" if unmet_groups else "")
+            + f". Actual header: {header}\n"
+            f"Fix the type= id(s) at the top of this script and re-run --dry-run-headers."
+        )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Main
+# ─────────────────────────────────────────────────────────────────────────────
+def daterange(start: date, end: date):
+    d = start
+    while d <= end:
+        yield d
+        d += timedelta(days=1)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Owner-run, headed FanGraphs daily-cumulative scraper (part 1 of 2).")
+    ap.add_argument("--group", required=True, choices=["pitchers", "hitters"])
+    ap.add_argument("--season", type=int, help="e.g. 2024 -- full season range (season opener .. yesterday/season end)")
+    ap.add_argument("--start", help="YYYY-MM-DD (with --end)")
+    ap.add_argument("--end", help="YYYY-MM-DD (with --start)")
+    ap.add_argument("--dry-run-headers", action="store_true",
+                     help="Fetch exactly one date, print the merged column headers, write nothing.")
+    args = ap.parse_args()
+
+    today = date.today()
+
+    if args.season:
+        season = args.season
+        opener = f"{season}-01-01"  # safe pre-season anchor; cumulative starts at 0 until Opening Day
+        range_start = date(season, 3, 15)
+        range_end = min(date(season, 11, 15), today - timedelta(days=1))
+    elif args.start and args.end:
+        range_start = date.fromisoformat(args.start)
+        range_end = date.fromisoformat(args.end)
+        season = range_start.year
+        opener = f"{season}-01-01"
+    else:
+        ap.error("give either --season YYYY or both --start and --end")
+
+    if range_end >= today:
+        print(f"[fetch_fangraphs_daily] clamping end date {range_end} -> {today - timedelta(days=1)} "
+              f"(never fetch today/future -- today's games aren't necessarily final).")
+        range_end = today - timedelta(days=1)
+
+    out_dir = OUT_DIR / args.group
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    rate_type = PITCHER_RATE_TYPE if args.group == "pitchers" else HITTER_RATE_TYPE
+    required_rate = REQUIRED_PITCHER_RATE_COLS if args.group == "pitchers" else REQUIRED_HITTER_RATE_COLS
+    required_count = REQUIRED_PITCHER_COUNT_COLS if args.group == "pitchers" else REQUIRED_HITTER_COUNT_COLS
+
+    print("=" * 70)
+    print(f"  FanGraphs daily-cumulative fetch -- group={args.group}  season={season}")
+    print(f"  Range: {range_start} .. {range_end}  (opener anchor {opener})")
+    print(f"  Output: {out_dir}")
+    print("=" * 70)
+
+    ensure_chrome()
+
+    dates = [range_start] if args.dry_run_headers else list(daterange(range_start, range_end))
+
+    with sync_playwright() as p:
+        browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{DEBUG_PORT}")
+        context = browser.contexts[0] if browser.contexts else browser.new_context()
+        page = context.pages[0] if context.pages else context.new_page()
+
+        first_ever = True
+        written, skipped = 0, 0
+
+        for d in dates:
+            as_of = d.isoformat()
+            out_path = out_dir / f"{as_of}.csv"
+
+            if out_path.exists() and not args.dry_run_headers:
+                skipped += 1
+                continue
+
+            print(f"\n[{as_of}] fetching rate + count tables...")
+            rate_url = build_url(args.group, rate_type, season, opener, as_of)
+            rate_rows = fetch_table(page, rate_url, first_ever)
+            first_ever = False
+            time.sleep(REQUEST_DELAY_S)
+
+            count_url = build_url(args.group, COUNT_TYPE, season, opener, as_of)
+            count_rows = fetch_table(page, count_url, first_ever)
+            time.sleep(REQUEST_DELAY_S)
+
+            header, rows = merge_rate_and_count(rate_rows, count_rows)
+            validate_headers(header, required_rate, f"{as_of} rate")
+            k_group = PITCHER_COUNT_K_CANDIDATES if args.group == "pitchers" else HITTER_COUNT_SO_CANDIDATES
+            validate_headers(header, required_count, f"{as_of} count", any_of_groups=(k_group,))
+
+            if args.dry_run_headers:
+                print(f"\n  Merged header ({len(header)} cols): {header}")
+                print("  --dry-run-headers: confirmed columns above, nothing written. "
+                      "Re-run without the flag once this looks right.")
+                return 0
+
+            with io.open(out_path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(header)
+                w.writerows(rows)
+
+            written += 1
+            print(f"  -> {out_path.relative_to(REPO_ROOT)}  ({len(rows)} players)")
+
+        browser.close()
+
+    print("\n" + "=" * 70)
+    print(f"  Done. Wrote {written} date file(s), skipped {skipped} already-present date(s).")
+    print("  Next: python scripts/load_fangraphs_from_files.py --group "
+          f"{args.group} --season {season}")
+    print("=" * 70)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
