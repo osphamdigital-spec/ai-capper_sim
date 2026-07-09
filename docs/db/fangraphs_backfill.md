@@ -112,6 +112,20 @@ season opener (only reachable if you pass an explicit `--start` earlier than
 Opening Day) — that case alone still writes a trusted 0-row marker CSV
 immediately, no retry needed.
 
+**Refinement: the shell-then-populate race no longer costs a re-navigation.**
+FanGraphs paints the table's headers immediately and fills in the data rows
+a moment later — on almost every post-opener date, the very first read
+landed in that header-only window, not a real challenge, and the earlier
+version of this fix treated that as a suspected challenge and did a full
+re-navigation retry (roughly doubling requests per date). Now, for any date
+where rows are expected, a header-only read is polled *within the same
+navigation* for up to ~20s while FanGraphs finishes populating rows, before
+ever falling back to the re-navigation/manual-clear path. A normal date now
+resolves in one fetch per table (two total: rate + count), same as before
+this whole fix chain started — the "Possible Cloudflare challenge... Retrying"
+banner should now be rare, appearing only for an actual challenge or a
+genuinely stuck page, not on routine dates.
+
 **Delay between requests is now randomized (3–10s)**, not a fixed ~2s, to
 reduce how fingerprintable the request pattern is to Cloudflare.
 
@@ -148,14 +162,18 @@ Repeat for `--season 2025` and `--season 2026` (2026 will stop at
 yesterday — never fetches today/future, since today's games aren't
 necessarily final).
 
-**What to expect on screen:** one block per date —
+**What to expect on screen:** one block per date, normally resolving in a
+single fetch per table (no re-navigation) even though FanGraphs briefly
+renders an empty table shell before populating it —
 `[2024-04-05] fetching rate table...` then (if non-empty)
 `[2024-04-05] fetching count table...` then
 `  -> data/fangraphs/pitchers/2024-04-05.csv  (### players)`. A pre-opener
 empty date (only if you overrode `--start` earlier than Opening Day) shows
 `empty (no games as-of DATE, before season opener ...) -- writing 0-row
-marker, skipping.` A challenge shows the "Possible Cloudflare challenge"
-banner above and retries automatically. A final summary line:
+marker, skipping.` The "Possible Cloudflare challenge... Retrying" banner
+should now be rare — it only fires when a table still hasn't rendered
+properly after ~20s of in-page polling, which means an actual challenge or a
+stuck page, not the routine header-then-rows render. A final summary line:
 `Wrote N date file(s), M legitimately-empty date(s), skipped K
 already-present date(s).`
 

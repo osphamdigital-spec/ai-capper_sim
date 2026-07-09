@@ -364,17 +364,45 @@ def safe_evaluate(page, js_code):
 
 _WAIT_SENTINELS = ("ERROR:_NO_TABLE_FOUND", "ERROR:_CHALLENGE")
 
+# FanGraphs paints the results table's headers immediately, then populates
+# rows a moment later via JS -- on almost every post-opener date the FIRST
+# read lands in that header-only shell window, not a real challenge. Give it
+# this long (within the SAME navigation, no re-goto) to finish populating
+# before falling back to the full challenge/retry path.
+SHELL_POPULATE_TIMEOUT_MS = 20000
 
-def wait_for_table(page, timeout_ms):
+
+def wait_for_table(page, timeout_ms, expect_rows=False):
     """Poll until the JS returns real table text, or a sentinel (challenge
     detected / no table found) once the timeout elapses. Both sentinels mean
-    "not ready" during polling -- the caller decides what to do about it."""
+    "not ready" during polling -- the caller decides what to do about it.
+
+    expect_rows=True additionally treats a rendered-but-still-header-only
+    table (<=1 line, i.e. no data rows yet) as "not ready" and keeps polling
+    -- up to SHELL_POPULATE_TIMEOUT_MS measured from the moment the header
+    shell was first seen, not from the start of the whole wait -- to resolve
+    FanGraphs' shell-then-populate race within this single navigation. Only
+    once that budget is exhausted does it give up and return the header-only
+    result, letting the caller's existing challenge/retry logic (a real
+    re-navigation) take over -- that path still correctly handles a genuine
+    stuck page or Cloudflare block.
+    """
     start = time.time()
+    shell_seen_at = None
     while (time.time() - start) * 1000 < timeout_ms:
         result = safe_evaluate(page, JS_LEADER_TABLE)
-        if result not in _WAIT_SENTINELS:
-            return result
-        time.sleep(0.5)
+        if result in _WAIT_SENTINELS:
+            shell_seen_at = None
+            time.sleep(0.5)
+            continue
+        if expect_rows and len(tsv_to_rows(result)) <= 1:
+            if shell_seen_at is None:
+                shell_seen_at = time.time()
+            if (time.time() - shell_seen_at) * 1000 < SHELL_POPULATE_TIMEOUT_MS:
+                time.sleep(0.5)
+                continue
+            return result  # shell never populated in time -- hand back as-is
+        return result
     return safe_evaluate(page, JS_LEADER_TABLE)  # one last read for the final verdict
 
 
@@ -399,12 +427,18 @@ def fetch_leaderboard(page, url: str, allow_legit_empty: bool):
     allow_legit_empty=True is the one case where a 0-row table is trusted
     at face value without any retry -- only used for dates strictly before
     the DB-discovered season opener, where "no games yet" is really true.
+    Everywhere else (expect_rows=True below), wait_for_table already resolves
+    FanGraphs' normal header-shell-then-populate race within THIS single
+    navigation -- the re-navigation retry loop below only fires for a real
+    stuck/challenged page, not the routine render race.
     """
+    expect_rows = not allow_legit_empty
+
     for attempt in range(1, MAX_CHALLENGE_RETRIES + 2):  # 1 initial try + retries
         page.goto(url, wait_until="load", timeout=60000)
         time.sleep(1.5)
 
-        raw = wait_for_table(page, timeout_ms=60000)
+        raw = wait_for_table(page, timeout_ms=60000, expect_rows=expect_rows)
 
         if raw in _WAIT_SENTINELS:
             if attempt > MAX_CHALLENGE_RETRIES:
@@ -419,7 +453,7 @@ def fetch_leaderboard(page, url: str, allow_legit_empty: bool):
             print("  in the Chrome window, clear it by hand now.")
             print("  Waiting (no timeout) for the results table to render...")
             print("=" * 70 + "\n")
-            raw = wait_for_table(page, timeout_ms=24 * 60 * 60 * 1000)  # effectively unbounded
+            raw = wait_for_table(page, timeout_ms=24 * 60 * 60 * 1000, expect_rows=expect_rows)  # effectively unbounded
             if raw in _WAIT_SENTINELS:
                 continue  # still stuck even after the unbounded wait -- retry with a fresh navigation
             rows = tsv_to_rows(raw)
