@@ -23,9 +23,18 @@ One-time per machine: Chrome + the persistent profile at
 must be available. The script launches/reuses it automatically.
 
 **The as-of mechanism is confirmed working.** `startdate`/`enddate` +
-`month=1000` + `qual=0` correctly returns each player's cumulative line
-through `enddate`, verified against a live render during the owner's first
-attempt — no further sanity-check of that mechanism is needed.
+`month=1000` correctly returns each player's cumulative line through
+`enddate`, verified against a live render during the owner's first attempt —
+no further sanity-check of that mechanism is needed.
+
+**`qual=1`, not `qual=0`.** `qual=0` renders a phantom all-zero row for every
+rostered player who simply hasn't played yet as-of that date — those aren't
+real data, and cumulative differencing already treats an absent earlier date
+as a zero baseline, so a missing row is the correct "hasn't played" signal.
+`qual=1` drops those phantom rows at the source (smaller payload too, less
+Cloudflare exposure). Old dumps fetched under `qual=0` still load cleanly:
+`load_fangraphs_from_files.py` defensively skips any zero-volume row at load
+time regardless of which `qual` value produced the file (see Part 2).
 
 **Start date is now DB-driven, not hardcoded.** The default fetch range for
 `--season YYYY` starts at the real Opening Day —
@@ -213,18 +222,24 @@ python scripts/load_fangraphs_from_files.py --group hitters --season 2024
 1. Builds a player-name index from `players` (already populated by
    `load_pitcher_stats_daily.py` / `load_hitter_stats_daily.py` for that
    season — run those first if `players` is empty for the season).
-2. Prints the match rate: `match rate: 8214/8300 = 99.0%`. Below
+2. Skips any row whose primary volume stat is zero/blank — `IP`/`TBF` for
+   pitchers, `PA` for hitters — before matching or writing, so a player who
+   hasn't played as-of that date gets no row at all (not a zero row), for
+   both new `qual=1` dumps and any older `qual=0` dumps still on disk. These
+   skipped rows are not counted as matched or unmatched (matching never runs
+   on them), so they don't affect the match-rate reporting below.
+3. Prints the match rate: `match rate: 8214/8300 = 99.0%`. Below
    `--min-match-rate` (default 90%) it **aborts before writing anything** and
    points at `data/fangraphs/unmatched_{group}_{season}.csv` for review
    (name, team, reason — `not_found` or `ambiguous`, and the candidate
    player_ids for ambiguous cases). Never guesses a match.
-3. Upserts `pitcher_counts_daily` / `hitter_counts_daily` (raw cumulative
+4. Upserts `pitcher_counts_daily` / `hitter_counts_daily` (raw cumulative
    counts) and updates the existing `xfip`/`siera`/`k_bb_pct`/`fip`
    (pitchers) or `wrc_plus` (hitters) columns on `pitcher_stats_daily` /
    `hitter_stats_daily` — UPDATE only, never inserts a new stat_date row
    there; a large "no-op" count in the printed summary means the Stats-API
    loader hasn't created that (player, date) row yet for this season.
-4. Prints final row counts per table.
+5. Prints final row counts per table.
 
 Re-running is idempotent (`ON CONFLICT ... DO UPDATE`).
 

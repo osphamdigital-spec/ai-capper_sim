@@ -232,6 +232,14 @@ def load_pitcher_file(path, player_index, unmatched_log, counts_rows, rate_rows)
             hbp = to_int(row[idx["HBP"]]) if "HBP" in idx else None
             tbf = to_int(row[idx[tbf_col]]) if tbf_col else None
 
+            # A player with no innings/batters-faced as-of this date hasn't
+            # played yet -- not a real zero. Skip so no row is written; an
+            # absent (player_id, stat_date) is already treated as a zero
+            # baseline by cumulative differencing downstream. Covers both
+            # qual=0 phantom rows in old dumps and any residual zero rows.
+            if not ip_outs and not tbf:
+                continue
+
             # FanGraphs' leaderboard exposes GB%/FB%/LD% as rates, not raw
             # batted-ball counts, and there's no reliable batted-balls-in-play
             # denominator in this scrape to back them out from. Left NULL
@@ -287,6 +295,11 @@ def load_hitter_file(path, player_index, unmatched_log, counts_rows, rate_rows):
             sb = to_int(row[idx["SB"]]) if "SB" in idx else None
             cs = to_int(row[idx["CS"]]) if "CS" in idx else None
             sf = to_int(row[idx["SF"]]) if "SF" in idx else None
+
+            # A player with no plate appearances as-of this date hasn't
+            # played yet -- not a real zero. Skip, same reasoning as pitchers.
+            if not pa:
+                continue
 
             wrc_plus = to_float(row[idx["wRC+"]]) if "wRC+" in idx else None
 

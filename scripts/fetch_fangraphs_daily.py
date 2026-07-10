@@ -286,6 +286,11 @@ def ensure_chrome():
 # URL building
 # ─────────────────────────────────────────────────────────────────────────────
 def build_url(group: str, type_param: str, season: int, opener: str, as_of: str) -> str:
+    # qual=1 (not 0) drops phantom all-zero rows for rostered players who
+    # haven't played as-of this date -- a player simply absent from the date's
+    # data is the correct "hasn't played yet" signal (cumulative differencing
+    # already treats an absent earlier date as a zero baseline). Also shrinks
+    # the payload -- less Cloudflare exposure.
     # month=1000 signals "use startdate/enddate for a custom range" on
     # FanGraphs' leaderboard -- also UNVERIFIED against a live render (see
     # module docstring / --dry-run-headers). If a dry run comes back with
@@ -295,7 +300,7 @@ def build_url(group: str, type_param: str, season: int, opener: str, as_of: str)
     return (
         "https://www.fangraphs.com/leaders/major-league?"
         f"pos=all&lg=all&ind=0&pageitems=2000000000&sortcol=0&sortdir=default"
-        f"&team=0&stats={stats}&qual=0&v_cr=202301"
+        f"&team=0&stats={stats}&qual=1&v_cr=202301"
         f"&season1={season}&season={season}"
         f"&startdate={opener}&enddate={as_of}"
         f"&type={type_param}&month=1000"
