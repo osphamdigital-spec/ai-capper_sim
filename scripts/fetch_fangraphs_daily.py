@@ -155,6 +155,27 @@ def polite_delay():
 # with no file written.
 MAX_CHALLENGE_RETRIES = 5
 
+# The single reused tab leaks renderer memory across hundreds of sequential
+# navigations in a long run and eventually crashes ("Aw, Snap!" / target
+# crashed) -- distinct from a Cloudflare challenge (see PageCrashed / recovery
+# path below). How many times to close the dead page, open a fresh one on the
+# SAME browser/context (the persistent profile / solved Turnstile session
+# lives at the context level, not the page, so this doesn't lose it), and
+# retry the same date before giving up loudly with no file written.
+MAX_CRASH_RECOVERIES = 3
+
+# Proactively recycle the tab every N dates (close + reopen) to release
+# accumulated renderer memory before it gets a chance to crash on its own.
+RECYCLE_EVERY_N_DATES = 25
+
+# FanGraphs' leaderboard only has ~1500 rostered players; the previous
+# 2000000000 "show everything" value forces the renderer to build one giant
+# DOM table per request, which is exactly the kind of per-page memory load
+# that contributes to the tab crash above. 5000 is a safe cap well above the
+# real player count with no truncation risk -- verified with --dry-run-headers
+# that the full list still comes back.
+PAGEITEMS = 5000
+
 # ── VERIFIED custom-column ids, reused unchanged from mlb_data_refresh.py ──
 PITCHER_RATE_TYPE = "c,13,36,37,47,48,49,62,70,122,217"
 #                      IP K/9 BB/9 LD% GB% FB% xFIP gmLI SIERA K-BB%
@@ -299,7 +320,7 @@ def build_url(group: str, type_param: str, season: int, opener: str, as_of: str)
     stats = "sta" if group == "pitchers" else "bat"
     return (
         "https://www.fangraphs.com/leaders/major-league?"
-        f"pos=all&lg=all&ind=0&pageitems=2000000000&sortcol=0&sortdir=default"
+        f"pos=all&lg=all&ind=0&pageitems={PAGEITEMS}&sortcol=0&sortdir=default"
         f"&team=0&stats={stats}&qual=1&v_cr=202301"
         f"&season1={season}&season={season}"
         f"&startdate={opener}&enddate={as_of}"
@@ -319,6 +340,15 @@ JS_LEADER_TABLE = """(() => {
 // legitimately-empty results table.
 const title = (document.title || '');
 const bodyText = document.body ? document.body.innerText.slice(0, 800) : '';
+
+// Renderer/tab crash ("Aw, Snap!") checked FIRST and separately from a
+// Cloudflare challenge below -- a crashed tab has no Turnstile to clear and
+// must not fall into the unbounded manual-clear wait. See PageCrashed /
+// TabManager.recycle() in Python.
+if (bodyText.includes('Aw, Snap') || bodyText.includes('Aw Snap')) {
+  return 'ERROR:_CRASHED';
+}
+
 const hasChallengeMarkup = !!(
   document.querySelector('iframe[src*="challenges.cloudflare.com"]') ||
   document.querySelector('#cf-challenge-running') ||
@@ -355,15 +385,59 @@ return rows.map(r =>
 })()"""
 
 
+class PageCrashed(Exception):
+    """The Chrome TAB itself died (renderer out-of-memory / "Aw, Snap!"),
+    NOT a Cloudflare challenge -- there is no Turnstile to clear, so this
+    must never fall into the unbounded manual-clear wait. Recoverable: close
+    the dead page and open a fresh one on the SAME browser/context (the
+    persistent profile / solved-Turnstile session lives at the context
+    level, not the page), then retry. See TabManager.recycle() and
+    MAX_CRASH_RECOVERIES."""
+
+
+# Substrings Playwright raises when the underlying tab/renderer has died,
+# as opposed to "Execution context was destroyed" (a normal, transient
+# same-page navigation event that safe_evaluate already retries past).
+_CRASH_ERROR_SIGNATURES = (
+    "Target crashed",
+    "Target page, context or browser has been closed",
+    "Target closed",
+    "has been closed",
+)
+
+
+def _looks_like_crash(err_text: str) -> bool:
+    return any(sig in err_text for sig in _CRASH_ERROR_SIGNATURES)
+
+
+def is_page_crashed(page) -> bool:
+    """Cheap, non-evaluating crash check -- safe to call even when the
+    page's JS context is dead. A closed page or a chrome-error:// URL (the
+    "Aw, Snap!" interstitial) both mean the tab crashed, not that a
+    Cloudflare challenge is showing (that page is still fully alive/evaluable)."""
+    try:
+        if page.is_closed():
+            return True
+        return page.url.startswith("chrome-error://")
+    except PlaywrightError:
+        return True
+
+
 def safe_evaluate(page, js_code):
     for _ in range(20):
         try:
-            return page.evaluate(js_code)
+            result = page.evaluate(js_code)
         except PlaywrightError as e:
-            if "Execution context was destroyed" in str(e):
+            msg = str(e)
+            if _looks_like_crash(msg) or is_page_crashed(page):
+                raise PageCrashed(msg) from e
+            if "Execution context was destroyed" in msg:
                 time.sleep(0.5)
                 continue
             raise
+        if result == "ERROR:_CRASHED":
+            raise PageCrashed("page body shows the 'Aw, Snap!' crash screen")
+        return result
     return "ERROR:_NO_TABLE_FOUND"
 
 
@@ -417,16 +491,44 @@ def tsv_to_rows(raw: str):
     return [l.split("\t") for l in lines]
 
 
-def fetch_leaderboard(page, url: str, allow_legit_empty: bool):
-    """Navigate and pull the leaderboard table, with Cloudflare-challenge
-    detection and retry baked in.
+class TabManager:
+    """Owns the single reused Chrome tab. The persistent profile / solved
+    Cloudflare session lives at the browser CONTEXT level, not the page --
+    so closing and reopening just the page (never the whole browser) both
+    releases the leaked renderer memory that causes the "Aw, Snap!" tab
+    crash on long runs AND keeps the already-solved Turnstile session."""
 
-    A challenge (explicit markers, or the table simply never rendering) and
-    a post-opener 0-row read are both treated the same way: don't write
-    anything, pause with an UNBOUNDED wait for the owner to clear it by hand
-    (identical UX whether this is the very first request of the run or a
-    mid-run re-challenge), then retry the SAME url. Up to MAX_CHALLENGE_RETRIES
-    retries; beyond that, raise loudly with nothing written so a re-run of
+    def __init__(self, context):
+        self.context = context
+        self.page = context.pages[0] if context.pages else context.new_page()
+
+    def recycle(self, reason: str):
+        print(f"  [tab] {reason} -- closing and reopening the tab to free renderer memory...")
+        try:
+            if not self.page.is_closed():
+                self.page.close()
+        except PlaywrightError:
+            pass  # already dead -- fine, we're replacing it anyway
+        self.page = self.context.new_page()
+
+
+def fetch_leaderboard(tabs: TabManager, url: str, allow_legit_empty: bool):
+    """Navigate and pull the leaderboard table, with Cloudflare-challenge
+    detection/retry AND tab-crash detection/recovery baked in, kept as two
+    clearly separate paths with independent retry budgets:
+
+    - CHALLENGE (a real Turnstile, or the table simply never rendering): the
+      tab is still alive. Don't write anything, pause with an UNBOUNDED wait
+      for the owner to clear it by hand, then retry the SAME url on the SAME
+      page. Up to MAX_CHALLENGE_RETRIES retries.
+    - CRASH (PageCrashed -- the tab itself died: renderer OOM / "Aw, Snap!"):
+      there is no Turnstile to clear and no point waiting -- recover
+      immediately by closing the dead page and opening a fresh one on the
+      same context (tabs.recycle()), then retry the SAME url. Up to
+      MAX_CRASH_RECOVERIES recoveries. This never eats into the challenge
+      retry budget above, and vice versa.
+
+    Beyond either budget: raise loudly with nothing written so a re-run of
     the whole script retries this date.
 
     allow_legit_empty=True is the one case where a 0-row table is trusted
@@ -438,32 +540,50 @@ def fetch_leaderboard(page, url: str, allow_legit_empty: bool):
     stuck/challenged page, not the routine render race.
     """
     expect_rows = not allow_legit_empty
+    attempt = 1
+    crash_attempt = 0
 
-    for attempt in range(1, MAX_CHALLENGE_RETRIES + 2):  # 1 initial try + retries
-        page.goto(url, wait_until="load", timeout=60000)
-        time.sleep(1.5)
+    while True:
+        try:
+            page = tabs.page
+            page.goto(url, wait_until="load", timeout=60000)
+            if is_page_crashed(page):
+                raise PageCrashed("chrome-error:// page detected right after navigation")
+            time.sleep(1.5)
 
-        raw = wait_for_table(page, timeout_ms=60000, expect_rows=expect_rows)
+            raw = wait_for_table(page, timeout_ms=60000, expect_rows=expect_rows)
 
-        if raw in _WAIT_SENTINELS:
-            if attempt > MAX_CHALLENGE_RETRIES:
-                raise RuntimeError(
-                    f"Gave up after {MAX_CHALLENGE_RETRIES} retries -- the results table "
-                    f"never rendered for {url} (Cloudflare challenge or a genuine page "
-                    f"failure). No file written; re-run to retry this date."
-                )
-            print("\n" + "=" * 70)
-            print(f"  Possible Cloudflare challenge (attempt {attempt}/{MAX_CHALLENGE_RETRIES + 1}) -- "
-                  "if you see a security check / Turnstile")
-            print("  in the Chrome window, clear it by hand now.")
-            print("  Waiting (no timeout) for the results table to render...")
-            print("=" * 70 + "\n")
-            raw = wait_for_table(page, timeout_ms=24 * 60 * 60 * 1000, expect_rows=expect_rows)  # effectively unbounded
             if raw in _WAIT_SENTINELS:
-                continue  # still stuck even after the unbounded wait -- retry with a fresh navigation
-            rows = tsv_to_rows(raw)
-        else:
-            rows = tsv_to_rows(raw)
+                if attempt > MAX_CHALLENGE_RETRIES:
+                    raise RuntimeError(
+                        f"Gave up after {MAX_CHALLENGE_RETRIES} retries -- the results table "
+                        f"never rendered for {url} (Cloudflare challenge or a genuine page "
+                        f"failure). No file written; re-run to retry this date."
+                    )
+                print("\n" + "=" * 70)
+                print(f"  Possible Cloudflare challenge (attempt {attempt}/{MAX_CHALLENGE_RETRIES + 1}) -- "
+                      "if you see a security check / Turnstile")
+                print("  in the Chrome window, clear it by hand now.")
+                print("  Waiting (no timeout) for the results table to render...")
+                print("=" * 70 + "\n")
+                raw = wait_for_table(page, timeout_ms=24 * 60 * 60 * 1000, expect_rows=expect_rows)  # effectively unbounded
+                if raw in _WAIT_SENTINELS:
+                    attempt += 1
+                    continue  # still stuck even after the unbounded wait -- retry with a fresh navigation
+                rows = tsv_to_rows(raw)
+            else:
+                rows = tsv_to_rows(raw)
+        except PageCrashed as e:
+            crash_attempt += 1
+            if crash_attempt > MAX_CRASH_RECOVERIES:
+                raise RuntimeError(
+                    f"Gave up after {MAX_CRASH_RECOVERIES} tab-crash recoveries -- the Chrome "
+                    f"tab kept crashing ({e}) while fetching {url}. No file written; re-run to "
+                    f"retry this date."
+                )
+            print(f"  [tab] renderer crash detected (recovery {crash_attempt}/{MAX_CRASH_RECOVERIES}): {e}")
+            tabs.recycle(reason="crash recovery")
+            continue  # retry the SAME url on the fresh tab -- doesn't touch the challenge-retry budget
 
         if len(rows) <= 1 and not allow_legit_empty:
             if attempt > MAX_CHALLENGE_RETRIES:
@@ -477,11 +597,10 @@ def fetch_leaderboard(page, url: str, allow_legit_empty: bool):
             print(f"  0 data rows on a post-opener date (attempt {attempt}/{MAX_CHALLENGE_RETRIES + 1}) "
                   f"-- likely a misclassified Cloudflare challenge, not a real empty result. Retrying...")
             polite_delay()
+            attempt += 1
             continue
 
         return rows
-
-    raise RuntimeError(f"Unreachable retry exhaustion for {url}")
 
 
 def merge_rate_and_count(rate_rows, count_rows, key_cols=("Name", "Team")):
@@ -687,10 +806,11 @@ def main():
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{DEBUG_PORT}")
         context = browser.contexts[0] if browser.contexts else browser.new_context()
-        page = context.pages[0] if context.pages else context.new_page()
+        tabs = TabManager(context)
 
         header_confirmed = False
         written, skipped, empty = 0, 0, 0
+        dates_processed = 0
 
         for d in dates:
             as_of = d.isoformat()
@@ -699,6 +819,16 @@ def main():
             if out_path.exists() and not args.dry_run_headers:
                 skipped += 1
                 continue
+
+            # Proactively recycle the tab every RECYCLE_EVERY_N_DATES dates --
+            # renderer memory leaks across hundreds of sequential navigations
+            # in a long run and eventually crashes ("Aw, Snap!") on its own;
+            # this releases that memory before it gets the chance. Counted
+            # against dates actually fetched, not skipped ones, since a
+            # skipped date makes no request at all.
+            if dates_processed and dates_processed % RECYCLE_EVERY_N_DATES == 0:
+                tabs.recycle(reason=f"periodic recycle after {dates_processed} dates")
+            dates_processed += 1
 
             # Only a date strictly before the true, DB-discovered season
             # opener can legitimately have zero rows (cumulative data can't
@@ -710,7 +840,7 @@ def main():
 
             print(f"\n[{as_of}] fetching rate table...")
             rate_url = build_url(args.group, rate_type, season, opener, as_of)
-            rate_rows = fetch_leaderboard(page, rate_url, allow_legit_empty)
+            rate_rows = fetch_leaderboard(tabs, rate_url, allow_legit_empty)
 
             if len(rate_rows) <= 1:
                 # Only reachable when allow_legit_empty was True -- a real
@@ -731,7 +861,7 @@ def main():
 
             print(f"[{as_of}] fetching count table...")
             count_url = build_url(args.group, COUNT_TYPE, season, opener, as_of)
-            count_rows = fetch_leaderboard(page, count_url, allow_legit_empty=False)
+            count_rows = fetch_leaderboard(tabs, count_url, allow_legit_empty=False)
             polite_delay()
 
             header, rows = merge_rate_and_count(rate_rows, count_rows)

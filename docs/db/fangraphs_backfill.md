@@ -138,6 +138,47 @@ genuinely stuck page, not on routine dates.
 **Delay between requests is now randomized (3–10s)**, not a fixed ~2s, to
 reduce how fingerprintable the request pattern is to Cloudflare.
 
+**The tab crashes ("Aw, Snap!") on long runs — now detected and recovered
+automatically, distinct from a Cloudflare challenge.** A single reused tab
+leaks renderer memory across hundreds of sequential navigations and
+eventually crashes. That crash used to get misdetected as a Cloudflare
+challenge — the script would hang waiting for a manual Turnstile clear that
+would never come, since there's no Turnstile on a dead tab. Now:
+
+- **Crash detection is explicit and separate from challenge detection.** A
+  crash is recognized by `page.is_closed()`, a `chrome-error://` URL, a
+  Playwright error whose message indicates the target died ("Target
+  crashed", "Target closed", etc.), or the page body showing "Aw, Snap!" —
+  none of which a live (even Turnstile-blocked) page ever produces.
+- **Recovery is automatic, not a manual-clear wait.** On a detected crash the
+  script closes the dead page and opens a fresh one on the *same*
+  browser/context — the persistent profile and any already-solved Turnstile
+  session live at the context level, not the page, so nothing is lost — then
+  retries the same date. Up to 3 recoveries (`MAX_CRASH_RECOVERIES`) before
+  giving up loudly with no file written (so a re-run resumes). This budget is
+  entirely separate from the Cloudflare-challenge retry budget above — a
+  crash never consumes a challenge retry and vice versa. You'll see:
+  ```
+  [tab] renderer crash detected (recovery 1/3): Target crashed
+  [tab] crash recovery -- closing and reopening the tab to free renderer memory...
+  ```
+- **Proactive recycling** closes and reopens the tab every 25 dates
+  (`RECYCLE_EVERY_N_DATES`) regardless of whether a crash has happened yet,
+  to release accumulated renderer memory before it gets the chance:
+  ```
+  [tab] periodic recycle after 25 dates -- closing and reopening the tab to free renderer memory...
+  ```
+- **`pageitems` dropped from `2000000000` to `5000`.** FanGraphs only has
+  ~1500 rostered players; the old value forced the renderer to build one
+  enormous DOM table per request, which is exactly the kind of per-request
+  memory load that fed the crash. 5000 is a safe cap well above the real
+  player count — verified with `--dry-run-headers` that the full player list
+  still renders unchanged.
+
+The Cloudflare-challenge path itself (a real Turnstile, page still alive) is
+untouched — still an unbounded manual-clear wait, only entered when the page
+demonstrably has NOT crashed.
+
 **Rate and count stay two separate requests, not combined into one.**
 Combining them into a single custom-column (`c,<id>,...`) request was
 considered — it would halve Cloudflare exposure per date — but this repo
