@@ -16,43 +16,48 @@ Flagging so it isn't mistaken for something I silently skipped.
 
 ---
 
-## Headline finding (read this first)
+## Headline finding (read this first) — CORRECTED 2026-07-11
 
-**`fetch_fangraphs_daily.py`'s `qual=1` change (from the previous session) does not do what it
-was believed to do, and is silently dropping most part-time players from every daily FanGraphs
-dump, all three seasons.**
+**An earlier version of this report blamed `qual=1` for the pitcher rate-stat coverage gap. That
+diagnosis was wrong on the mechanism. The owner correctly identified the real cause: this repo's
+pitcher fetch uses `stats=sta` (FanGraphs' Starting Pitching board), which excludes relief
+pitchers by definition — it has nothing to do with `qual`.**
 
-The earlier fix's intent was "drop the all-zero phantom rows for players who haven't played yet."
-`qual=1` on a FanGraphs leaderboard URL is **not** a simple "at least 1 IP/PA" filter — it's
-FanGraphs' real **qualification-rate threshold** (the same one that gates batting-title/ERA-title
-leaderboards: roughly 1 IP or 3.1 PA per team game played, cumulative). Verified directly:
+Corrected, empirically (re-diagnosed 2026-07-11, connected via Playwright CDP to the owner's
+already-solved Chrome session, same 2024-06-15 date used in the original diagnosis):
 
-- 2024-06-15: MLB Stats API shows **630** distinct pitchers had appeared in a game that season.
-  The FanGraphs pitcher file for that exact date has **261** rows.
-- Alex Vesia (Dodgers reliever, active all of 2024 per Stats API) **never appears in a single
-  2024 FanGraphs pitcher file** — he pitched too infrequently to clear the rate threshold on any
-  single date, despite being a real, active, non-zero pitcher all season.
-- Row counts grow monotonically through the season (134 rows on 2024-04-01 → 261 on 2024-06-15 →
-  370 on 2024-09-29) — the classic shape of a *rate* threshold that more players clear as their
-  cumulative innings/PA accumulate, not a *presence* threshold.
+| `stats=` board | `qual=1` rows | `qual=0` rows | Alex Vesia present? |
+|---|---|---|---|
+| `sta` (Starting Pitching — **what this repo fetches**) | 259 | 261 | **No** |
+| `pit` (all pitching, starters + relievers) | 642 | 656 | **Yes** |
+| `rel` (Relief Pitching) | 454 | 467 | **Yes** |
 
-**Consequence:** `pitcher_stats_daily.xfip/siera/fip` and `hitter_stats_daily.wrc_plus` are only
-filled for the subset of (player, date) rows where that player had ALSO cleared FanGraphs' rate
-threshold that day — roughly **32%** of pitcher rows and **~99.7%** of hitter rows (hitters clear
-the PA-rate threshold much faster than pitchers clear the IP-rate one, which is why this was much
-more visible on the pitcher side). This is not a name-matching problem (match rates below are all
-98.5%+) and not a bug in `load_fangraphs_from_files.py` (its defensive zero-row skip is working
-correctly, see Step 1) — it is the wrong FanGraphs query parameter.
+Two things this proves:
 
-**Recommended fix:** change `fetch_fangraphs_daily.py`'s `qual=1` back to `qual=0` (FanGraphs'
-real "show every rostered player, no rate threshold" value) and re-run the owner's headed-browser
-fetch for all three seasons. The **zero-row problem `qual=1` was meant to solve is already fully
-handled** by `load_fangraphs_from_files.py`'s load-time defensive filter (verified in Step 1 —
-zero all-zero rows landed in either counts table across all three seasons already loaded under
-`qual=1`), so reverting to `qual=0` loses nothing on that front while recovering the missing
-majority of pitcher rate-stat coverage. I did not make this change myself — it requires
-re-running the owner's headed/Cloudflare-gated fetch (`fetch_fangraphs_daily.py` is explicitly
-owner-run, not CC-run), so it's reported here rather than silently redone.
+1. **`qual=1` vs `qual=0` makes only a ~1–2% difference at every board** (259→261, 642→656,
+   454→467) — exactly consistent with "drop the handful of true 0-IP/0-PA phantom rows," never
+   the large swing a rate-qualification threshold would produce. `qual` is not the coverage
+   driver. (The owner confirmed FanGraphs' `qual=y` is the numeric-minimum filter, not the
+   rate-based "qualified" leaderboard toggle the original diagnosis assumed — that assumption was
+   the error.)
+2. **`stats=sta` is the actual driver.** Alex Vesia (an active, non-zero Dodgers reliever all of
+   2024) is **absent from `sta` but present in both `pit` and `rel`** on the identical date/qual —
+   he isn't missing because of any threshold, he's missing because the Starting Pitching board
+   correctly never lists a pure reliever. The 259-row `sta` count vs. MLB Stats API's 630
+   pitchers-appeared-by-that-date is the starters-vs-everyone gap, not a qualification-rate gap.
+
+**This means `pitcher_stats_daily.xfip/siera/fip`'s ~33% fill (unchanged finding, see STEP 1
+below) is BY DESIGN of the current fetch scope, not a bug**: this repo has only ever fetched
+starting-pitcher rate columns from FanGraphs. Every reliever's `xfip`/`siera`/`fip`/`velocity`/
+`csw_pct` row is correctly absent because it was never fetched, not because it was filtered out
+at load time or via `qual`.
+
+**Decision needed from the owner, not made here (diagnosis only, per instructions):** whether to
+add a second `stats=pit` (or `stats=rel`) fetch/load pass to cover relievers, given `stats=sta`
+was presumably chosen deliberately at some point. No fetch params were changed and nothing was
+re-fetched for this correction — see the STEP 1 corrections below for exactly what remains
+accurate from the original audit (the zero-row defensive filter, match rates, and the underlying
+33%/99.7% fill numbers are all still correct; only the *cause* was wrong).
 
 ---
 
@@ -84,8 +89,10 @@ pitcher_counts_daily rows with ip_outs=0/NULL AND tbf=0/NULL: 0
 hitter_counts_daily rows with pa=0/NULL:                       0
 ```
 
-So the *specific* thing Step 1 asked me to confirm (no phantom zero-row contamination) is clean.
-The *qual=1* choice itself has the much larger side effect documented above.
+So the *specific* thing Step 1 asked me to confirm (no phantom zero-row contamination) is clean —
+this remains true and unchanged after the correction above. **`qual=1` itself is NOT the cause of
+the larger pitcher rate-stat gap** (corrected 2026-07-11 — see the Headline Finding); that gap is
+`stats=sta` only ever fetching starting pitchers.
 
 **`pitcher_stats_daily.xfip/siera/fip` and `hitter_stats_daily.wrc_plus` fill, post-load:**
 
@@ -145,16 +152,19 @@ column in that group is ≥99% filled — see the deliberate-null legend below f
 | column group | 2024 (20,586 rows) | 2025 (20,711 rows) | 2026 (11,507 rows) |
 |---|---|---|---|
 | era, k_pct, bb_pct, k_bb_pct, gb_pct, ip, gs (Stats-API) | ~100% | ~100% | ~100% |
-| velocity, csw_pct (Statcast Tier A) | 32.5% | 33.8% | 33.1% |
+| velocity (Statcast Tier A) | 99.5% (20,484) | 99.2% (20,555) | 99.0% (11,394) |
+| csw_pct (Statcast Tier A) | 99.8% (20,555) | 99.9% (20,685) | 99.7% (11,476) |
 | xba_allowed…barrel_pct_vs_rhb (Statcast Tier B, 16 cols) | ~99.5–99.8% | ~99.6–99.8% | ~99.5–99.8% |
-| **xfip, siera, fip** (FanGraphs) | **32.5%** — see headline finding | **33.8%** | **33.1%** |
+| **xfip, siera, fip** (FanGraphs) | **32.5%** — see headline finding (starters only, `stats=sta`) | **33.8%** | **33.1%** |
 | **stuff_plus** | **0%** (deliberate — no free source, schema-documented) | **0%** | **0%** |
 
-(velocity/csw_pct also show the same ~33% fill as xfip/siera/fip — those are Statcast Tier A
-columns filled by `load_statcast_daily.py`, which only updates EXISTING `pitcher_stats_daily`
-rows, same granularity constraint as the FanGraphs join. Worth noting this isn't unique to the
-FanGraphs qual=1 issue — it's the same "only rows where a matching as-of-date row already
-exists" ceiling. See Real Gap #3 below.)
+**Correction (2026-07-11):** an earlier draft of this table incorrectly showed `velocity`/
+`csw_pct` at ~33% fill and attributed it to "the same ceiling as the FanGraphs join." That was a
+transcription error while hand-parsing the raw audit query output, not a real finding —
+`velocity`/`csw_pct` come from `load_statcast_daily.py`'s own per-pitch Savant pull (which covers
+every pitcher, starters and relievers alike, independent of FanGraphs entirely) and are correctly
+~99–100% filled, as the corrected numbers above show. Only `xfip`/`siera`/`fip` (the actual
+FanGraphs `stats=sta` columns) show the ~33% starters-only gap — see the Headline Finding.
 
 ### `hitter_counts_daily` / `pitcher_counts_daily` (FanGraphs, schema v1.2)
 
@@ -313,11 +323,15 @@ All checks below came back clean; specifics:
 
 ## Prioritized REAL gaps (not auto-fixed — recommendations only)
 
-1. **[HIGH] `qual=1` in `fetch_fangraphs_daily.py` silently drops ~67% of pitcher rate-stat
-   coverage and an unknown fraction of hitter coverage below the ~99.7% currently seen** (see
-   Headline Finding). **Fix:** revert to `qual=0`, re-run the owner's headed fetch for
-   2024/2025/2026, then re-run `load_fangraphs_from_files.py` for all 6 group×season combos
-   (idempotent — safe to re-run). No load-side change needed; the zero-row defense already works.
+1. **[DECISION NEEDED, not a bug] `pitcher_stats_daily.xfip/siera/fip` are only ~33% filled
+   because this repo's FanGraphs pitcher fetch uses `stats=sta` (Starting Pitching board),
+   which by definition never includes relief pitchers** (see corrected Headline Finding — `qual`
+   is not involved; confirmed empirically 2026-07-11). This is either a deliberate original scope
+   choice (starters-only was always the intent) or an unnoticed gap — **the owner should decide**
+   whether relief-pitcher rate stats are wanted. **If yes:** add a second fetch/load pass using
+   `stats=pit` (all pitchers) or `stats=rel` (relievers only) in `fetch_fangraphs_daily.py`, store
+   it alongside or instead of the current `sta` pull, and re-run
+   `load_fangraphs_from_files.py`. Nothing was changed or re-fetched for this diagnosis.
 
 2. **[HIGH] `lineups` has zero rows for 2026 — 100% of 2026 final games are missing their
    as-played starting lineup.** `scripts/load_lineups.py` exists, works (2024/2025 are fully
