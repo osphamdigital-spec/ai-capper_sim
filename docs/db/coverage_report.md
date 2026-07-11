@@ -393,3 +393,88 @@ All checks below came back clean; specifics:
 Nothing above was auto-fixed except Step 1's FanGraphs load (explicitly authorized in the
 request). Everything else is reported with its recommended command for the owner/next session to
 run deliberately.
+
+---
+
+## After fixes (2026-07-11)
+
+Real Gaps #2, #3, #4 (lineups, hitter batted-ball spray, per-game roof) were run this session,
+per instructions. No fetch params were changed; nothing else was re-fetched.
+
+### Real Gap #2 — `lineups` 2026
+
+`python scripts/load_lineups.py --season 2026`. 2024/2025 were confirmed already fully populated
+(40,734 rows / 4,526 (game,team) lineups each) before running.
+
+| season | (game,team) lineups | rows |
+|---|---|---|
+| 2026 | 2,558 (100% of 1,279 final games × 2) | 23,022 |
+
+Verified: 0 lineup rows joined to a non-final game; 0 orphan `player_id`s; 563 new player
+identity rows upserted.
+
+### Real Gap #3 — `hitter_stats_daily` batted-ball type/spray columns
+
+`python scripts/load_batted_ball_daily.py --season {2024,2025,2026}`.
+
+| season | rows in range | updated (gb/fb/ld/popup/pull/cent/oppo) | no-BBE-as-of (left NULL) |
+|---|---|---|---|
+| 2024 | 49,473 | 49,378 (99.8%) | 95 |
+| 2025 | 49,955 | 49,844 (99.8%) | 111 |
+| 2026 | 28,646 | 28,543 (99.6%) | 103 |
+
+**2025's spray-sign self-check needed a fix, not a bypass.** The loader's `verify_spray_direction()`
+tested only its first known pull-heavy hitter (Joey Gallo) and raised immediately on failure
+instead of trying the second candidate already in its own dict. For 2025, Gallo's split (pull
+35.39% / cent 38.0% / oppo 26.6%) wasn't clearly pull-dominant and the check raised. Before
+touching anything, this was manually cross-checked against the second candidate (Kyle Schwarber,
+pull 39.44% / cent 38.82% / oppo 21.74% — pull dominant) using the loader's own functions: both
+hitters kept `oppo_pct` clearly the *smallest* bucket, which is the actual signature that rules
+out a true sign inversion (an inverted pull/oppo convention would make oppo the *largest* bucket,
+not the smallest). Gallo's near-tie is real 2025 decline/small-sample behavior, not a bug.
+
+Per the owner's direction, `verify_spray_direction()` was patched (not bypassed with
+`--skip-verify`) to: (1) check every known candidate instead of stopping at the first, (2) assert
+`oppo_pct` is never the largest bucket for *any* candidate (the actual inversion signature), and
+(3) require only that *at least one* candidate show `pull_pct` clearly dominant, rather than
+demanding it from every candidate in every season. Re-run through this fixed, non-bypassed
+verification path — 2025 and 2026 both passed:
+
+```
+2025: Joey Gallo bbe=421 pull%=35.39 cent%=38.0 oppo%=26.6
+      Kyle Schwarber bbe=322 pull%=39.44 cent%=38.82 oppo%=21.74
+      OK -- oppo_pct is never the dominant bucket, and at least one known pull-heavy hitter
+      shows pull_pct dominant.
+2026: Joey Gallo bbe=223 pull%=40.36 cent%=39.46 oppo%=20.18
+      Kyle Schwarber bbe=203 pull%=38.92 cent%=48.28 oppo%=12.81
+      OK -- same result.
+```
+
+`scripts/load_batted_ball_daily.py` was committed with this fix.
+
+### Real Gap #4 — `games.roof` per-game actual state
+
+Reviewed `scripts/load_park_roof.py` before running (see loader review in Real Gap #4 above) —
+correct and leakage-safe: sources `gameData.weather.condition` from the MLB live-feed at game
+time, never a static/prior value, and only ever writes rows already marked `is_final`. Ran for
+all three seasons:
+
+| season | closed | dome | open | NULL (no weather.condition in feed) |
+|---|---|---|---|---|
+| 2024 | 327 | 84 | 1,852 | 6 |
+| 2025 | 325 | 4 | 1,934 | 5 |
+| 2026 | 182 | 45 | 1,052 | 0 |
+
+2025's dome count collapsing from 84 to 4 is a real event, not a bug: Tropicana Field's roof was
+damaged by Hurricane Milton (Oct 2024) and the Rays played their 2025 season at Steinbrenner
+Field, an open-air stadium — verified this matches the known relocation, consistent with
+Real Gap #4's Athletics/Rays mid-window relocation note already in this report.
+
+Verified: 0 non-final games have `roof` set (leakage check clean); `games.roof` now shows real
+`'closed'` values for the first time (previously 0 across the whole database, as flagged in the
+original Real Gap #4). `scripts/load_park_roof.py` committed (previously untracked).
+
+### Still open (unchanged, not touched this session)
+
+Real Gaps #1 (FanGraphs `stats=sta` starters-only scope), #5, #6, #7, #8 remain exactly as
+described above — no decision was made on any of them, per instructions.
