@@ -3,9 +3,20 @@
 scripts/consensus.py  --  Layer 3: Method 1 x Method 2 consensus (AND-gate).
 
 Two independent predictors each run through their own Layer B path (Method 1:
-run_method1_local.py; Method 2: its own live/local dispatch) and each produce a
+run_method1_v2.py, flipped 2026-07-13 -- see docs/OPEN_ITEMS.md; Method 2: its
+own live/local dispatch, still v1 pending its own cut-over) and each produce a
 pick dict with the SAME shape (see run_picks.build_pick): model_p, mean_total,
 total_sd, dispersion_verdict, side, totals_side, ml_units, totals_units, etc.
+
+NOTE (2026-07-13): Method 1's model_p/mean_total are now the frozen Layer 3
+CALIBRATED values (run_method1_v2.apply_calibration), not raw Layer 2 output
+-- this module reads whatever the pick dict's model_p/mean_total keys hold and
+was never coupled to how they were produced, so no code change was needed
+here. Comparing calibrated-M1 against still-raw M2 is mechanically fine and
+preserves independence (M2 never sees M1's output or calibrator); ML_BAND/
+TOTAL_BAND re-tuning for the calibrated scale is deferred, not done in this
+pass -- until M2 also flips, one side of every comparison is calibrated and
+the other isn't, which is a known asymmetry, not a bug.
 
 This module takes two such pick dicts for the SAME game and decides, per leg
 (ML and totals SEPARATELY), whether the two predictors agree closely enough to

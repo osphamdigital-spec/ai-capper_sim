@@ -24,7 +24,8 @@ Usage:
 Reads:
     daily/{sport}/{date}/{game_id}/{model}_prompt.txt   (assembled by watcher)
     data/{sport}/{date}/games.json                      (odds for edge math)
-    docs/methods/method_{model}_sim_v1.md               (gate thresholds)
+    docs/methods/method_{model}_sim_v2.md               (gate thresholds; M1 flipped to v2
+                                                         2026-07-13, see docs/OPEN_ITEMS.md)
     docs/SCHEMA_CONTRACT.md                             (validation reference)
 
 Writes:
@@ -814,8 +815,18 @@ def dispersion_demote(units: str, verdict: str) -> str:
 # ---------------------------------------------------------------------------
 
 def load_method_doc_text(model: str) -> str:
-    """Read a model's method doc text, or '' if missing (forces fallback gate)."""
-    p = PROJECT_ROOT / "docs" / "methods" / f"method_{model}_sim_v1.md"
+    """Read a model's method doc text, or '' if missing (forces fallback gate).
+
+    Points at the v2 doc (flipped 2026-07-13). NOTE: no method doc, v1 or v2,
+    has ever embedded the GATE_ML/GATE_TOTALS machine-readable convention
+    parse_model_gate() looks for -- every model's Section 6/7 gate is prose,
+    so gate_used has always resolved to "fallback" (FALLBACK_GATE_ML/TOTALS)
+    for every model regardless of doc version. This flip is a correctness/
+    consistency fix (pointing at the doc that's actually authoritative now),
+    not a functional change -- see docs/OPEN_ITEMS.md if the prose-gate parser
+    gap is ever closed.
+    """
+    p = PROJECT_ROOT / "docs" / "methods" / f"method_{model}_sim_v2.md"
     if not p.exists():
         return ""
     return p.read_text(encoding="utf-8")

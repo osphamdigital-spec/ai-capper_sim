@@ -4,7 +4,17 @@
 Start BEFORE the earliest game's T-60 fire window (i.e. your evening AEST / US morning).
 Started late, the watcher can't retroactively fire.
 
-## 1. Fetch the slate (once, in the morning ET)
+## 1. Refresh the backtest DB (once, before the fetch chain)
+```
+python scripts/refresh_daily_stats.py --start YYYY-MM-DD --end YYYY-MM-DD
+```
+Method 1 is now v2 (`run_method1_v2.py`) and reads its features from the leakage-safe
+Postgres DB as-of `stats_through_date` (slate_date - 1). This brings the DB current for
+now-finalized games up to that cutoff via the existing idempotent loaders (safe to
+re-run). **Skipping this step does not crash the watcher** -- M1-v2 will fire on a
+stale DB -- but its features will silently lag real games. Run it every slate day.
+
+## 2. Fetch the slate (once, in the morning ET)
 ```
 python scripts/fetch_all.py --sport mlb --date YYYY-MM-DD
 ```
@@ -15,7 +25,7 @@ real gap (missing mlb_game_pk, or an unexpected neutral field) -- a game flagged
 way will never fire a pick. Fix it or exclude that game before starting the watcher;
 do not proceed on NOT READY.
 
-## 2. Start the watcher (leave running all day, own window, machine awake)
+## 3. Start the watcher (leave running all day, own window, machine awake)
 ```
 python -u scripts/run_lineup_watcher.py --sport mlb --date YYYY-MM-DD --poll-interval 60
 ```
@@ -26,14 +36,14 @@ Optional flags:
 - `--mock-m2-api` -- no-cost dry run of Method 2
 - `--dry-run` -- just show clustering, no picks/no API
 
-## 3. Grade (after all games are final -- next morning your time)
+## 4. Grade (after all games are final -- next morning your time)
 ```
 python scripts/grade_shadow_run.py --sport mlb --date YYYY-MM-DD
 ```
 Three tracks (M1 / M2 / consensus) vs final scores. qwen is reported separately
 (degenerate: M1==M2). CLV shows only for games whose closing line was captured.
 
-## What step 1 runs internally (do NOT run these yourself)
+## What step 2 runs internally (do NOT run these yourself)
 fetch_odds.py -> fetch_teamstats.py -> fetch_pitchers.py -> fetch_team_offense_splits.py
 -> fetch_park_factors.py -> fetch_bullpen.py -> fetch_weather.py -> fetch_umpires.py
 -> readiness gate.

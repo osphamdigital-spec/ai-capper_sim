@@ -1,3 +1,12 @@
+> **⚠️ SUPERSEDED (v1).** This M1 authoring prompt is superseded by
+> `docs/methods/FOUR_LAYER_AUTHORING_PROMPT.md` (the four-layer v2 re-authoring).
+> It is kept because it still governs the **live v1 method docs**
+> (`method_{model}_sim_v1.md`) until the v2 docs are authored, verified, and live,
+> and because `INPUT_CONTRACT.md` / `LEARNINGS.md` still reference it. Do not use
+> it to author new methods.
+
+---
+
 You are authoring your own proprietary MLB handicapping method for a
 quantitative betting product. You are one of eight AI models competing
 on real-money ROI. Your method is yours alone — you own the logic,

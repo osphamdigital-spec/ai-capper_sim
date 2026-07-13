@@ -1,0 +1,30 @@
+# AI CAPPER SIM — Python dependencies
+# Layers 1-3 of the prediction system (feature engine, simulation, ML calibration)
+# plus the DB/backtest tooling already in use by the loaders.
+#
+# Install (Windows PowerShell, from repo root):
+#   python -m venv .venv
+#   .\.venv\Scripts\Activate.ps1
+#   pip install -r requirements.txt
+#
+# Note: psycopg2-binary (not psycopg2) — prebuilt wheels, no compiler needed on
+# Windows, and it provides the same `psycopg2` module the loaders import.
+
+# --- data / numerics ---
+pandas
+numpy
+scipy
+statsmodels
+
+# --- machine learning (Layer 3 calibration) ---
+scikit-learn
+lightgbm
+xgboost
+
+# --- database ---
+sqlalchemy
+psycopg2-binary
+
+# --- IO / validation ---
+requests
+pydantic

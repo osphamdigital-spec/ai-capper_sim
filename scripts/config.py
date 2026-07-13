@@ -55,7 +55,11 @@ BACKTEST_DIR         = RESULTS_DIR / "backtest"         # per-model JSONL
 PIPELINE_ERRORS_DIR  = RESULTS_DIR / "pipeline_errors"  # parser failure logs
 
 # ---------------------------------------------------------------------------
-# Model roster  (8 models, all API-accessed, no historical records from v2)
+# Model roster  (7 models). Method 1 flipped to v2 (feature_engine + Layer 3
+# calibrator) 2026-07-13 for all 7, including glm -- glm is HELD only for
+# live Method 2 API dispatch (no docs/api_model_settings.json entry yet), its
+# M1 leg runs locally like the others. Method 2 is still v1 pending its own
+# cut-over. See docs/OPEN_ITEMS.md.
 # ---------------------------------------------------------------------------
 
 MODEL_ROSTER = [

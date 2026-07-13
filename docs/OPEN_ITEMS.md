@@ -1,5 +1,67 @@
 # OPEN ITEMS
 
+## load_batted_ball_daily.py spray-direction sign convention -- unverified guard, do not loosen (2026-07-13)
+`spray_bucket()`'s pull/center/oppo classification depends on an unverified sign
+convention (Savant does not publish a pull/cent/oppo field to check against directly
+-- see the loader's own module docstring and `verify_spray_direction()`). The loader
+guards this at every bulk write by checking known extreme pull hitters (Joey Gallo,
+Kyle Schwarber) show `pull_pct` clearly dominant and `oppo_pct` never dominant; it
+raises loudly instead of silently loading data with a possibly-inverted sign. This is
+the ONE thing in that loader not independently verified against a Savant-native label
+-- kept as a known limitation, not fixed here. **Do not widen/relax the guard's
+thresholds or add `--skip-verify` to any automated path** to make a run "succeed" --
+if the check ever fails, investigate the coordinate/sign logic, don't loosen the gate.
+
+## parse_model_gate() has never honored model-owned gates (found 2026-07-13)
+`run_picks.py::parse_model_gate()` expects a `GATE_ML:` / `GATE_TOTALS:` prose
+convention that no method doc (v1 or v2) actually uses -- every model has always
+fallen through to `FALLBACK_GATE` regardless of what its doc's Section 6/7 (v2) or
+equivalent (v1) actually specifies. Not a v2 regression -- this has been true since
+the gate-parsing code was written; CLAUDE.md's "model's own gate" description has
+never matched behavior in practice.
+
+**Why it's fixable now:** the v2 authoring prompt (`FOUR_LAYER_AUTHORING_PROMPT.md`
+Sections 6/7) requires every model to state explicit numeric 3u/1u/LEAN/PASS edge-gate
+and totals-gate cutoffs in a fixed format, unlike v1's freeform prose gates. Once all
+7 models have v2 docs (currently true for Method 1; Method 2 v2 is authored but
+unwired), `parse_model_gate()` could be rewritten to parse that fixed numeric format
+instead of guessing at prose.
+
+**Do NOT change gate logic in this commit** -- this is recorded as future work only.
+Fixing it now would silently change every model's live gate behavior mid-cutover,
+which is out of scope for the M1 v2 wiring being committed here.
+
+## Phase E finding: M1 has NO demonstrable backtested edge yet (2026-07-12)
+Four-layer v2 re-authoring, Layer 3 shared calibrator (`scripts/calibrate.py`), walk-forward
+over all 5,833 final 2024/2025/2026 games, 6 expanding chronological folds (fold 1 = warm-up,
+folds 2-6 evaluated on ~4,860 held-out (game, model) rows each). Results, held-out only:
+
+- **Calibrated Brier ~0.25 and log-loss ~0.69 across ALL 7 M1 models** -- indistinguishable
+  from a base-rate ("always predict ~50%") predictor. This is not a calibration failure; it is
+  isotonic regression correctly reporting that, once evaluated honestly out-of-sample, none of
+  the 7 models' raw win-probability output carries demonstrable real-world skill yet.
+- **Raw reliability slope ~0.07-0.11** for kimi/chatgpt/opus/deepseek/glm (weak-but-positive;
+  far below the 1.0 a well-calibrated raw signal would show). **gemini and qwen show NEGATIVE
+  raw slope** (-0.077, -0.042) -- their raw `model_p` was very weakly anti-correlated with the
+  actual outcome on this walk-forward split. Flagged for a closer look later; not treated as a
+  wiring blocker since the calibrator neutralizes it safely either way (isotonic can't do worse
+  than predicting the base rate).
+- **Totals: MAE ~3.56 runs raw, ~3.56-3.58 calibrated** -- essentially no skill, and the linear
+  residual correction has almost nothing to fix (consistent with every model's own Section 10
+  saying win-prob, not totals, was their primary expected calibration gain).
+- Full metrics table: `data/calibration/metrics_report_iso_v1_2026-07-12.json`. Frozen
+  calibrator artifacts (identity for any model without one): `data/calibration/{model}_calibrator_iso_v1_2026-07-12.pkl`.
+
+**Bottom line: Method 1, as currently authored, has no demonstrated backtested edge.** The
+shared calibrator is wired (Phase E Step 5, `scripts/run_method1_v2.py::apply_calibration`,
+applied after Layer 2 / before Layer 4 edge math) so M1 stops being overconfident and stops
+looking falsely differentiated, but calibration cannot manufacture skill that isn't there. Any
+real edge in this system is expected to come from **Method 2 and/or the consensus layer**, which
+are live-shadow-only (not backtestable today -- see FOUR_LAYER_REAUTHORING_PLAN.md §2) and have
+not yet been evaluated against real outcomes. Do not treat M1's backtest numbers as validating
+the product; they validate only that the pipeline plumbing (features -> scenarios -> Layer B ->
+calibration) is leakage-safe and mechanically correct.
+
 ## Leakage guard mtime timezone fix (2026-07-07)
 `fetch_pitchers.py` and `fetch_team_offense_splits.py` derive a static file's as-of date
 from its mtime (`config.assert_no_leakage()`'s proxy, since these files carry no

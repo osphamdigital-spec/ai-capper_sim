@@ -1,8 +1,17 @@
 #!/usr/bin/env python
 """
-scripts/run_method1_local.py  --  Method 1 LOCAL runner (frozen baseline, no API).
+scripts/run_method1_local.py  --  Method 1 v1 LOCAL runner (frozen baseline, no API).
 
-Method 1 is the frozen local Python baseline (see CLAUDE.md architecture pivot):
+**SUPERSEDED LIVE-SIDE 2026-07-13.** The live watcher (scripts/run_lineup_watcher.py)
+now calls scripts/run_method1_v2.py (feature_engine + Layer 3 calibrator) for
+Method 1 -- this v1 runner is no longer part of the live pipeline. It is kept
+(not archived, unlike its v1 method docs in docs/archive/methods/) solely
+because scripts/backtest_method1.py still imports build_fire_payload/
+load_method1_fn from it for historical v1-vs-v2 comparison. See
+docs/OPEN_ITEMS.md for the flip and the v2 backtest finding (no demonstrated
+edge; this was an engineering cut-over, not an ROI claim).
+
+Method 1 v1 is the frozen local Python baseline (see CLAUDE.md architecture pivot):
 each docs/methods/method_{model}_sim_v1.md is Option B, complete stdlib-only
 Python. This runner loads that doc's Section 8 function, execs it in isolation,
 feeds it ONE game's team-level fire-time JSON (the frozen INPUT_CONTRACT shape),

@@ -293,8 +293,12 @@ not exist. The re-authoring round binds each model to these exact keys, plus the
 mandatory EXECUTION CONTRACT section (RUNNABLE_CODE vs LLM_ESTIMATION) that
 retires the fictional engine claims.
 
-REAUTHORING_PROMPT.md embeds this exact JSON. The two files must stay byte-aligned
-on field names. If either changes, bump both and re-version.
+**STATUS (2026-07-13):** this v1 contract and the `docs/archive/REAUTHORING_PROMPT.md`
+that embedded it are retired -- Method 1 flipped to v2, which consumes
+`docs/FEATURE_CONTRACT_v2.md`'s feature_engine vector instead (see
+`docs/methods/FOUR_LAYER_AUTHORING_PROMPT.md` and `docs/OPEN_ITEMS.md`). This file is
+kept only because `scripts/run_method1_local.py`/`scripts/backtest_method1.py` still
+reference the v1 shape for historical comparison.
 
 ---
 

@@ -84,8 +84,18 @@ STEPS = [
     ("fetch_umpires.py",              ["--date", "{date}"]),
 ]
 
+# Scripts whose leakage guard checks a static reference file's mtime as a
+# proxy for its stats-through date (see config.assert_no_leakage). Refreshing
+# that file the same ET day as the slate (mtime == slate date) trips the
+# guard even when the content is genuinely only through the prior day -- the
+# owner-confirmed --skip-leakage-check override exists in both scripts for
+# exactly this case. Only these two accept the flag; --sport/--date-only
+# scripts must not receive it.
+LEAKAGE_CHECK_SCRIPTS = {"fetch_pitchers.py", "fetch_team_offense_splits.py"}
 
-def run_step(script_name: str, args_template: list, sport: str, date: str) -> bool:
+
+def run_step(script_name: str, args_template: list, sport: str, date: str,
+             skip_leakage_check: bool = False) -> bool:
     """
     Run one fetch script as a subprocess with the SAME sport/date threaded
     through explicitly (never let a sub-script fall back to its own "today"
@@ -94,6 +104,8 @@ def run_step(script_name: str, args_template: list, sport: str, date: str) -> bo
     """
     script_path = SCRIPTS_DIR / script_name
     args = [a.format(sport=sport, date=date) for a in args_template]
+    if skip_leakage_check and script_name in LEAKAGE_CHECK_SCRIPTS:
+        args = args + ["--skip-leakage-check"]
     cmd = [sys.executable, str(script_path)] + args
 
     print(f"\n{'-'*60}")
@@ -153,12 +165,22 @@ def get_neutral_fields(game: dict, date: str) -> tuple:
 # real "hasn't started this season yet" signal) survives.
 SIDE_TO_CONTEXT_PITCHER = {"team_a": "pitcher_away", "team_b": "pitcher_home"}
 
+# A side's own starter.* fields depend on that side's OWN pitcher, but a
+# side's offense.vs_hand split depends on the OPPOSING pitcher's hand (it's
+# "this team's batters vs a LHP/RHP", where the LHP/RHP is whoever they're
+# facing today) -- so the posted/gs exemption checks for vs_hand must look at
+# the opponent's context.pitcher_away/home, not the side's own. Found live
+# 2026-07-08: PHI@CIN, PHI's pitcher unposted correctly left CIN's (team_b)
+# vs_hand neutral, but the old same-side check looked at CIN's own (posted)
+# starter and wrongly flagged it as an unexpected gap.
+OPPONENT_SIDE = {"team_a": "team_b", "team_b": "team_a"}
+
 
 def classify_unexpected(payload: dict, neutral_fields: list, context: dict) -> list:
     """
     Split neutral_fields into expected vs unexpected (a real fetch/join
-    failure). Three expected-neutral conditions, all meaning "there is
-    genuinely little/no real data to join here, not a fetch bug":
+    failure). Expected-neutral conditions, all meaning "there is genuinely
+    little/no real data to join here, not a fetch bug":
 
       1. Probable pitcher not posted yet -- starter.name == "DATA UNAVAILABLE".
       2. Probable pitcher IS posted but has 0 or no recorded MLB starts this
@@ -170,12 +192,23 @@ def classify_unexpected(payload: dict, neutral_fields: list, context: dict) -> l
          gs=0, only relief innings so far; Hunter Greene -- no 2026 MLB stats
          at all, rostered under a minor-league affiliate per the schedule
          hydrate). Neither is a join bug -- there is no real starter rate
-         data to join yet for either.
+         data to join yet for either. For a `.starter.` field this checks the
+         SAME side's pitcher; for an `offense.vs_hand` field it checks the
+         OPPOSING side's pitcher (see OPPONENT_SIDE above).
       3. Indoor venue (context.weather.roof == "dome") -- fetch_weather.py
          deliberately skips the API call for domes (weather not applicable),
          so weather.* staying neutral is correct, not missing data. Verified
          live 2026-07-06: NYY@TB at Tropicana Field, context.weather.roof ==
          "dome", note == "Indoor stadium -- weather not applicable".
+      4. `.starter.gb_pct` specifically, when the pitcher IS posted with real
+         starts this season but doesn't meet Fangraphs' qual=5 (min innings
+         pitched) threshold baked into PITCHER_SEASON_URL in
+         mlb_data_refresh.py -- he will never appear in
+         pitchers_season_ld_gb_fb.txt regardless of refresh cadence, so this
+         is a permanent source-side gap for low-innings/mostly-relief arms,
+         not a staleness or join bug. Verified live 2026-07-08: KC@NYM,
+         Steven Cruz -- gs=1, 28.1 IP season-to-date, absent from a
+         same-day-refreshed pitchers_season_ld_gb_fb.txt.
 
     doubleheader is never in neutral_fields at all (build_fire_payload always
     hardcodes it, never appends it) so it needs no special-casing here.
@@ -193,10 +226,25 @@ def classify_unexpected(payload: dict, neutral_fields: list, context: dict) -> l
         raw_pitcher = (context.get(ctx_key) or {}) if ctx_key else {}
         pitcher_no_starts_this_season = not raw_pitcher.get("gs")   # 0, None, or missing
 
-        if pitcher_unposted and (".starter." in field or field.endswith("offense.vs_hand")):
-            continue  # expected-neutral -- probable pitcher not posted yet
-        if pitcher_no_starts_this_season and (".starter." in field or field.endswith("offense.vs_hand")):
-            continue  # expected-neutral -- posted, but 0 real MLB starts this season
+        is_vs_hand = field.endswith("offense.vs_hand")
+        if is_vs_hand:
+            opp_prefix = OPPONENT_SIDE.get(side_prefix)
+            opp_side = payload.get(opp_prefix, {}) if isinstance(payload.get(opp_prefix), dict) else {}
+            opp_starter_name = opp_side.get("starter", {}).get("name") if isinstance(opp_side.get("starter"), dict) else None
+            opp_pitcher_unposted = opp_starter_name == "DATA UNAVAILABLE"
+            opp_ctx_key = SIDE_TO_CONTEXT_PITCHER.get(opp_prefix)
+            opp_raw_pitcher = (context.get(opp_ctx_key) or {}) if opp_ctx_key else {}
+            opp_pitcher_no_starts = not opp_raw_pitcher.get("gs")
+
+            if opp_pitcher_unposted or opp_pitcher_no_starts:
+                continue  # expected-neutral -- the OPPOSING pitcher (whose hand this split needs) isn't posted / has no starts yet
+        else:
+            if pitcher_unposted and ".starter." in field:
+                continue  # expected-neutral -- probable pitcher not posted yet
+            if pitcher_no_starts_this_season and ".starter." in field:
+                continue  # expected-neutral -- posted, but 0 real MLB starts this season
+            if field.endswith(".starter.gb_pct") and raw_pitcher.get("gs"):
+                continue  # expected-neutral -- posted with real starts, but below Fangraphs' qual=5 IP threshold; never in the source table
         if is_dome and field.startswith("weather."):
             continue  # expected-neutral -- indoor venue, weather not applicable
         unexpected.append(field)
@@ -280,6 +328,12 @@ def main():
     )
     parser.add_argument("--sport", default="mlb", help="Sport code (default: mlb)")
     parser.add_argument("--date", required=True, help="Slate date YYYY-MM-DD (US Eastern). Required.")
+    parser.add_argument(
+        "--skip-leakage-check", dest="skip_leakage_check", action="store_true",
+        help="Owner-confirmed override forwarded to fetch_pitchers.py / "
+             "fetch_team_offense_splits.py for a same-ET-day static file "
+             "refresh whose content is confirmed not actually leaked (mtime "
+             "only). Never use to silence a real leak.")
     args = parser.parse_args()
 
     print(f"\n{'='*60}")
@@ -288,7 +342,8 @@ def main():
 
     results = {}
     for script_name, args_template in STEPS:
-        results[script_name] = run_step(script_name, args_template, args.sport, args.date)
+        results[script_name] = run_step(script_name, args_template, args.sport, args.date,
+                                         skip_leakage_check=args.skip_leakage_check)
 
     print(f"\n{'='*60}")
     print(f"  FETCH CHAIN SUMMARY")

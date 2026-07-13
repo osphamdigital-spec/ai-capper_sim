@@ -1,5 +1,11 @@
 # METHOD 2 — AUTHORING PROMPT (v1)
 
+> **⚠️ SUPERSEDED (v1).** This M2 authoring prompt is superseded by
+> `docs/methods/FOUR_LAYER_AUTHORING_PROMPT.md` (the four-layer v2 re-authoring).
+> It is kept because it still governs the **live v1 predictor docs**
+> (`method2_predictor_{model}_v1.md`) until the v2 docs are authored, verified, and
+> live. Do not use it to author new predictors.
+
 **Purpose:** Author Method 2 as a full *live prediction engine* — NOT a demote-only lineup gate. New contract. Do not reuse the old lineup-gate authoring prompt.
 
 **Dispatch:** Claude Code fires this to each model in the live roster **[kimi, chatgpt, opus, gemini, deepseek, qwen]** (glm HELD until its API is wired) via the author transport, **web search OFF**.

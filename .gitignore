@@ -28,6 +28,13 @@ picks/**/*.csv
 results/**/*.json
 results/**/*.txt
 results/**/*.csv
+data/**/*.parquet
+data/**/*.pkl
+data/**/*.joblib
+data/chrome-profile/
+data/backtest/
+data/features/
+data/calibration/
 
 # OS
 .DS_Store
@@ -35,3 +42,15 @@ Thumbs.db
 
 # Local scaffolding (not part of the repo's build)
 .openclaw/
+.autoclaw/
+.opencode/
+.cluster/
+
+# Browser-automation debug dumps (webbridge tool)
+webbridge-req-*.json
+
+# Scratch / handoff (never committed)
+temp/
+
+# Partial authoring-session dump (chatgpt only, not all 7 models -- not a real archive)
+docs/methods/_v2_fourlayer/

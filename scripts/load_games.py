@@ -25,7 +25,7 @@ Usage:
     python scripts/load_games.py --season 2024
     python scripts/load_games.py --start 2024-07-01 --end 2024-07-07
     # custom DB target (default is the local docker Postgres):
-    DATABASE_URL=postgresql://capper:capper_local@localhost:5432/capper_sim \
+    DATABASE_URL=postgresql://capper:something_local@localhost:5432/capper_sim \
         python scripts/load_games.py --season 2024
 
 Requires the docker Postgres to be up (docker compose up -d).
@@ -43,7 +43,7 @@ from psycopg2.extras import execute_batch
 
 MLB_API_BASE = "https://statsapi.mlb.com/api/v1"
 SPORT_ID = {"mlb": 1}
-DEFAULT_DB = "postgresql://capper:capper_local@localhost:5432/capper_sim"
+DEFAULT_DB = "postgresql://capper:something_local@localhost:5432/capper_sim"
 
 # statsapi teamId -> canonical abbreviation (same map used elsewhere in the repo,
 # keyed by stable numeric id so a franchise rename never breaks the join).

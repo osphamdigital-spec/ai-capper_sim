@@ -88,7 +88,9 @@ labelled OK) plus tie/winner-flag rounding bug (~1% of games).
 R3: fixed direction + ties but PASS was structurally unreachable (offset SD capped below threshold).
 R4: widened offset spread; PASS now fires correctly. Final verified spread over 6000 fuzz games:
 OK 1409 / CAP 3020 / PASS 1571; 0 hard-rule failures; model_p monotonic 0.50→1.00.
-Recurring root causes now documented in REAUTHORING_PROMPT.md "COMMON FAILURE MODES".
+Recurring root causes now documented in docs/archive/REAUTHORING_PROMPT.md "COMMON FAILURE
+MODES" (v1 authoring prompt, retired 2026-07-13 when Method 1 flipped to v2 -- superseded by
+docs/methods/FOUR_LAYER_AUTHORING_PROMPT.md; historical note preserved as-is above).
 
 **2026-06-30** | build step 2 (method-authoring) — glm dispersion watch item (not a defect)
 glm's dispersion gate keys off winner-margin variance, so it kills/caps the closest games —

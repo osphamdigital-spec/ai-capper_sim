@@ -17,7 +17,9 @@ Usage:
 Reads:
     data/{sport}/{date}/games.json          -- built by fetch scripts
     docs/model_roster.md                    -- active model list (read fresh each fire)
-    docs/methods/method_{model}_sim_v1.md   -- loaded inside build_prompt()
+    docs/methods/method2/method2_predictor_{model}_v1.md -- loaded inside build_prompt()
+                                             (Method 2 is still v1; Method 1 flipped to v2,
+                                             see run_m1_local() below and docs/OPEN_ITEMS.md)
 
 Writes:
     data/{sport}/{date}/games.json          -- updated with confirmed lineup data
@@ -55,8 +57,15 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 from tz_util      import ET          # US Eastern timezone object (from v2 tz_util.py)
 from build_prompt import build_prompt, load_model_roster  # step-3 module (Method 2 prompts)
 
-# Method 1 (frozen local baseline) -- reused unchanged, never rebuilt here.
-from run_method1_local import build_fire_payload, load_method1_fn
+# Method 1 v2 (four-layer re-authoring, flipped live 2026-07-13) -- feature_engine
+# reads Postgres directly (requires scripts/refresh_daily_stats.py to have run for
+# today's slate before fire time), Section 9 + per-model adapters, then the frozen
+# Layer 3 calibrator, all reused unchanged from run_method1_v2.py -- never rebuilt
+# here. See docs/OPEN_ITEMS.md "Phase E finding" -- M1 has no demonstrated
+# backtested edge yet; this flip is an engineering cut-over (honest, calibrated,
+# maintainable), not a claim of improved ROI.
+from run_method1_v2 import load_method1_v2_fn, MODEL_ADAPTERS, apply_calibration
+from feature_engine import build_features
 from run_picks import (
     validate_contract, layer_b_math, build_pick, read_best_odds,
     dispatch_model, extract_scenario_json,
@@ -347,16 +356,21 @@ def fire_time(cluster: list) -> datetime:
 def run_m1_local(game: dict, model: str, sport: str, date: str,
                  m1_scratch: Path) -> None:
     """
-    Method 1 (frozen local baseline) for one game x model: build the
-    INPUT_CONTRACT fire_payload from the live game object, load + exec that
-    model's Section 8 function, run it through the EXISTING Layer B path
-    (validate_contract -> layer_b_math -> build_pick), and record both the
-    raw table and the pick dict. Never calls apply_method2 -- see
-    run_method1_local.py's independence guardrail; that discipline is
-    preserved here because this calls the exact same functions, not a copy.
+    Method 1 v2 for one game x model: build the Layer 1 feature vector from
+    Postgres (feature_engine.build_features -- requires today's slate's games
+    row + stat tables to already be refreshed, see scripts/refresh_daily_stats.py
+    and docs/RUNBOOK.md), adapt to that model's own Section 9 key names
+    (MODEL_ADAPTERS, run_method1_v2.py), run Layer 2, apply the frozen Layer 3
+    calibrator (apply_calibration), then the EXISTING Layer B path
+    (validate_contract -> layer_b_math -> build_pick) on the CALIBRATED
+    model_p/mean_total -- so downstream consensus (scripts/consensus.py)
+    compares calibrated, honest predictions. Never calls apply_method2 -- see
+    run_method1_local.py's original independence guardrail; that discipline is
+    preserved here (M2 is a fully separate call, still v1, until its own
+    cut-over -- see docs/OPEN_ITEMS.md).
 
     No API, no web, no market data reaches the predictor's function -- only
-    build_fire_payload()'s team-level translation of the live game object.
+    the DB-backed feature vector, exactly as Method 1's backtest path builds it.
 
     Writes (UTF-8, atomic):
         daily/{sport}/{date}/{game_id}/{model}_m1_table.json
@@ -366,18 +380,31 @@ def run_m1_local(game: dict, model: str, sport: str, date: str,
     model's M1 failure never blocks that same game's M2 fire or other models.
     """
     gid = game["game_id"]
-    fn = load_method1_fn(model, m1_scratch)
+    fn = load_method1_v2_fn(model, m1_scratch)
     if fn is None:
-        raise RuntimeError(f"no Method 1 Section 8 function loaded for '{model}'")
+        raise RuntimeError(f"no Method 1 v2 Section 9 function loaded for '{model}'")
 
-    payload = build_fire_payload(game, date)
-    obj = fn(payload)
+    vec = build_features(gid, "m1_baseline")
+    adapted = MODEL_ADAPTERS[model](vec)
+    adapted = {k: v for k, v in adapted.items() if v is not None}
+    obj = fn(adapted)
     scenarios, warnings = validate_contract(obj, gid)
     for w in warnings:
         print(f"  [M1 WARN] {model} {gid} -- {w}")
     math_out = layer_b_math(scenarios)
+
+    calibrated = apply_calibration(model, math_out["model_p"], math_out["mean_total"])
+    math_out_calibrated = dict(
+        math_out,
+        model_p=calibrated["model_p_calibrated"],
+        mean_total=calibrated["mean_total_calibrated"],
+    )
+
     odds = read_best_odds(game)
-    pick = build_pick(game, model, scenarios, obj["dispersion_verdict"], math_out, odds)
+    pick = build_pick(game, model, scenarios, obj["dispersion_verdict"], math_out_calibrated, odds)
+    pick["model_p_raw"] = math_out["model_p"]
+    pick["mean_total_raw"] = math_out["mean_total"]
+    pick["calibrator_version"] = calibrated["calibrator_version"]
     # --- STOP here. apply_method2() is intentionally never called (independence). ---
 
     out_dir = PROJECT_ROOT / "daily" / sport / date / gid
@@ -386,7 +413,8 @@ def run_m1_local(game: dict, model: str, sport: str, date: str,
     save_json(out_dir / f"{model}_m1_pick.json", pick)
 
     print(f"  [M1 OK]    {model} {gid} -- model_p={pick['model_p']:.4f} "
-          f"mean_total={pick['mean_total']:.3f} ml_units={pick['ml_units']}")
+          f"(raw {pick['model_p_raw']:.4f}) mean_total={pick['mean_total']:.3f} "
+          f"ml_units={pick['ml_units']} calibrator={pick['calibrator_version']}")
 
 
 # ---------------------------------------------------------------------------

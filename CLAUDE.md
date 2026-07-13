@@ -2,6 +2,38 @@
 
 **Read this file at the start of every session.**
 
+## FOUR-LAYER V2 RE-AUTHORING (in progress — read before touching prediction docs)
+
+The prediction system is being re-authored to the original four-layer design
+(Layer 1 feature engine → Layer 2 simulation → Layer 3 ML calibration → Layer 4
+betting decision), now that a leakage-safe historical Postgres DB exists. The
+two-predictor split and consensus gate are preserved: M1 (historical-safe,
+backtestable) and M2 (rich, live) each run Layers 1–3, consensus + Layer 4 sit
+above. Governing docs:
+- `docs/FOUR_LAYER_REAUTHORING_PLAN.md` — the step-by-step plan + invariants.
+- `docs/FEATURE_CATALOG.md` — per-field source / leakage rule / Historical-safe vs M2-only.
+- `docs/methods/FOUR_LAYER_AUTHORING_PROMPT.md` — per-model v2 authoring prompt
+  (supersedes `REAUTHORING_PROMPT.md` + `method2/METHOD2_AUTHORING_PROMPT.md`).
+- `docs/db/schema_current.sql` — flattened DB ground truth (18 tables + 2 views).
+
+**Status: Method 1 is v2, LIVE.** `run_lineup_watcher.py::run_m1_local` calls
+`run_method1_v2.py` (feature_engine `m1_baseline` profile → per-model adapter →
+each doc's Section 9 Option-B function → Layer B → the frozen Layer 3 calibrator).
+All 7 models verified crash-free on real games. Walk-forward calibration against
+5,833 historical games found **no demonstrable backtested edge yet** (base-rate
+Brier/log-loss across all 7 models) — an honest engineering result, not a bug;
+see `docs/OPEN_ITEMS.md` "Phase E finding". `scripts/refresh_daily_stats.py` is a
+new pre-slate prerequisite that keeps the DB current for M1-v2's as-of features
+(see RUNBOOK.md).
+
+**Method 2 v2 docs are authored but UNWIRED** (still dispatches v1 live) —
+wiring M2 to v2 and Layer 4 (odds/betting decision) are the next phases, out of
+scope until picked up explicitly.
+
+The **v1** method docs (`method_{model}_sim_v1.md`, `method2_predictor_{model}_v1.md`)
+and their authoring prompts remain on disk for reference / rollback. Do not delete
+v1 artifacts.
+
 ## WHAT THIS IS
 
 A subscription product (not a fairness experiment). A seven-model roster runs self-authored multi-scenario simulation engines for MLB moneyline + totals. Goal: at least one profitable path on real-money ROI.
@@ -129,8 +161,22 @@ Mark. Show before you run; one step at a time; comment code for learning; sport/
 
 ### CLEANUP (2026-07-01)
 
-- Removed openclaw scaffolding (`.openclaw/`, AGENTS/HEARTBEAT/IDENTITY/SOUL/TOOLS/USER.md).
 - Removed broken v2 orchestrators `run_daily_2.py` and `run_postmortem_all.py` (referenced a `query_model.py` that no longer exists; superseded by the JIT `run_lineup_watcher.py` → `run_picks.py` flow).
+
+### CLEANUP (2026-07-05)
+
+- Actually removed openclaw/other-agent-tool scaffolding this time: `.openclaw/`, `.autoclaw/`,
+  `.opencode/`, `.cluster/`, and root-level AGENTS/HEARTBEAT/IDENTITY/SOUL/TOOLS/USER.md — the
+  2026-07-01 entry above claimed these were removed but they were still present on disk;
+  confirmed unreferenced anywhere in scripts/docs before deleting.
+- Removed ~30 stray `webbridge-req-*.json` debug dumps from repo root (ad-hoc browser-automation
+  tool output, not project data) and gitignored the pattern.
+- Removed stale debug artifacts `blank_input.txt`, `lineup_run.log` (session scratch files).
+- Removed empty bogus directory `D:reposai-capper_simdatamlb` — created by some other CLI tool
+  running `mkdir -p D:\repos\ai-capper_sim\data\mlb` under a POSIX/bash shell, which strips
+  backslashes as escape characters rather than treating them as path separators, collapsing the
+  Windows path into one literal directory name. Not caused by anything in this repo's scripts
+  (grepped clean); no code fix needed, just hygiene.
 - Refactored `run_picks.py` model dispatch to read `docs/api_model_settings.json` (see MODEL / API CONFIG).
 
 ## METHOD-DOC REVIEW OUTPUT FORMAT

@@ -98,17 +98,27 @@ this should be a fallback, not the primary path.
 
 ## The two predictors
 
-**Method 1 — frozen local baseline (`scripts/run_method1_local.py`).**
-Each `docs/methods/method_{model}_sim_v1.md` is Option B: complete, stdlib-only Python
-(its Section 8 function). The runner extracts that function, execs it in isolation, feeds
-it one game's team-level fire-time JSON (the frozen `docs/INPUT_CONTRACT.md` shape), and
-pipes the returned scenario table through the existing Layer B path in `run_picks.py`
-unchanged. **No API call, no market data, no lineup data** — this keeps Method 1 cheap,
+**Method 1 — v2, four-layer, DB-backed (`scripts/run_method1_v2.py`, called from
+`run_lineup_watcher.py::run_m1_local`).** Each `docs/methods/method_{model}_sim_v2.md`
+declares Layer 1 (a feature manifest read from the leakage-safe Postgres DB via
+`scripts/feature_engine.py`'s `m1_baseline` profile, as-of `stats_through_date`) and
+Layer 2 (its own Section 9 Option-B function, run through a per-model adapter). Layer 3
+applies a shared, frozen, walk-forward-fit calibrator (`scripts/calibrate.py` artifacts
+in `data/calibration/`) to `model_p`/`mean_total` before the pick reaches Layer B.
+**No API call, no market data, no lineup data** — this keeps Method 1 cheap,
 deterministic, and backtestable, and preserves backtest integrity (leakage-safe). Method 1
 does NOT run through the old demote-only Method 2 gate (`apply_method2`); it uses each
-model's own gate parsed from its doc.
+model's own gate parsed from its doc. `scripts/refresh_daily_stats.py` must be run
+pre-slate to keep the DB current for this as-of read (see RUNBOOK.md). Walk-forward
+validation against 5,833 historical games found no demonstrable backtested edge yet
+(`docs/OPEN_ITEMS.md` "Phase E finding") — the calibrator prevents overconfidence but
+cannot manufacture skill that isn't in the raw signal.
 
-**Method 2 — live prediction engine (`docs/methods/method2/method2_predictor_{model}_v1.md`).**
+The v1 baseline (`scripts/run_method1_local.py`, `method_{model}_sim_v1.md`) remains on
+disk for reference/rollback but is no longer the live path.
+
+**Method 2 — live prediction engine (`docs/methods/method2/method2_predictor_{model}_v1.md`,
+still v1 — v2 docs are authored but not yet wired).**
 Fires live per game x model within each cluster when lineups confirm. This is where the real
 information edge lives (lineup divergence, bullpen fatigue, late news). Each of the six
 live-roster docs is an independent estimator; four are Option A (LLM estimation: kimi,
