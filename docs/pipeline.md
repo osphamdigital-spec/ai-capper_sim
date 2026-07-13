@@ -21,9 +21,9 @@ fire time so all three pick streams can be graded against the game result later.
                                    |
              +---------------------+----------------------+
              |                                            |
-   METHOD 1 (local Python)                      METHOD 2 (live API, clustered)
-   team-level fire-time JSON                    confirmed lineups + live inputs
-   frozen, no API call                          fires per game x model in the cluster
+   METHOD 1 (v2, local, DB-backed)              METHOD 2 (live API, clustered)
+   as-of features from Postgres                 confirmed lineups + live inputs
+   sim + frozen calibrator, no API              fires per game x model in the cluster
              |                                            |
              v                                            v
         LAYER B math                                 LAYER B math
@@ -62,9 +62,11 @@ to restart mid-day and exits when every model x game pair in the slate is resolv
 heartbeat file records liveness (PID + last tick).
 
 (Current implementation: `scripts/run_lineup_watcher.py` owns polling + clustering + the
-T-60 fire; `scripts/build_prompt.py` assembles prompts; `scripts/run_picks.py` owns all
-API dispatch, Layer B, and logging. `scripts/run_method1_local.py` runs the frozen
-baseline. Watcher output/dedup/heartbeat live under `daily/{sport}/{date}/`.)
+T-60 fire; `scripts/build_prompt.py` assembles Method 2 prompts; `scripts/run_picks.py`
+owns all Method 2 API dispatch, Layer B, and logging. Method 1 is fired by
+`run_lineup_watcher.py::run_m1_local`, which calls the v2 pipeline in
+`scripts/run_method1_v2.py`; the v1 `scripts/run_method1_local.py` is retained for
+backtest/rollback only. Watcher output/dedup/heartbeat live under `daily/{sport}/{date}/`.)
 
 The same poll loop also owns **closing-line capture**: independent of clustering or lineup
 confirmation, each game's capture window opens `CLOSING_CAPTURE_MINS_BEFORE` (5) minutes
@@ -183,7 +185,8 @@ same game result, independently, so each layer's real edge is measured on its ow
 
 Each track also gets **closing-line value (CLV)**: the fire-time price is compared to the
 closing line captured near first pitch (see `CLOSING_CAPTURE_MINS_BEFORE` above). Grading +
-CLV live in `scripts/grade_picks.py` and `scripts/fetch_closing_odds.py`; raw per-bucket
+CLV live in `scripts/grade_shadow_run.py` (operator entrypoint, per RUNBOOK) over
+`scripts/grade_picks.py` and `scripts/fetch_closing_odds.py`; raw per-bucket
 calibration is produced by `scripts/build_calibration.py` (numbers only — no verdicts, no
 named-leak instructions).
 
