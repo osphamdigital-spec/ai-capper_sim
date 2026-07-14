@@ -1,5 +1,43 @@
 # OPEN ITEMS
 
+## kimi model_p degeneracy -- PARKED, unfixed (2026-07-14)
+qwen and opus's model_p degeneracy fixes are applied+committed (pinned 95.8%->27.2% and
+85.9%->2.1%). kimi remains degenerate: 85.5% of games pinned at model_p 0/1, its four
+scenarios all scale away_exp/home_exp by a common scalar so the winner never flips.
+Two authoring-model API attempts failed: (1) file returned as corrupted markdown
+(escaped underscores, &#x20; entities) that would not compile; (2) stricter retry
+compiled with correct scenario schema keys but used the WRONG entry-function
+name/signature (predict(game, features) instead of the required predict_method1(single
+dict)) and invented a third non-matching feature manifest instead of reusing the
+existing DB-backed one. RESUME REQUIREMENTS for the next attempt: the fix prompt must
+(a) pin the exact entry-fn name+signature: def predict_method1(features: dict) -> dict,
+(b) paste adapt_kimi()'s exact output feature keys and forbid inventing new ones,
+(c) keep the hard scenario/output contract already given, (d) require >=2
+opposite-direction asymmetric scenarios driven by a real differential (see
+temp/degeneracy_diag.md for the mechanism). The gemini Section 9 is the working pattern.
+
+## Odds source is being retired -- TheOddsAPI replaced by owner-provided script (decided 2026-07-13, not yet implemented)
+Owner decision, recorded here for tracking only -- **do NOT implement any odds-source
+code change until the owner hands off the replacement script's interface.**
+
+Surfaced during the STEP 2 integrated dry-run: TheOddsAPI returned 0 games for a slate
+5 days out (2026-07-17) even though the MLB Stats API schedule already listed 15 games
+for that date -- books don't post lines that far ahead, so `fetch_odds.py` (which today
+also creates `games.json`, the slate's game list every other fetch script and the
+watcher depend on) failed the whole chain to `SLATE NOT READY` purely because odds
+weren't posted yet, not because the slate itself was unknown.
+
+**Planned fix (owner-directed):** decouple the slate's game list from odds.
+`games.json` will be built from the MLB Stats API schedule directly (which posts
+schedules far in advance and is not the constraint). Odds (opening line, line-movement
+history, current line near first pitch) will come from a separate owner-provided script,
+fetched near T-60 and again near first pitch -- not in the morning `fetch_all.py` chain.
+This also directly supports Layer 4's planned opening-vs-current line-movement signal
+(`FOUR_LAYER_REAUTHORING_PLAN.md` Step 4), which needs an early snapshot distinct from
+the current best-available-line capture at fire.
+
+TheOddsAPI itself is being retired from the pipeline once the owner's script is wired in.
+
 ## load_batted_ball_daily.py spray-direction sign convention -- unverified guard, do not loosen (2026-07-13)
 `spray_bucket()`'s pull/center/oppo classification depends on an unverified sign
 convention (Savant does not publish a pull/cent/oppo field to check against directly

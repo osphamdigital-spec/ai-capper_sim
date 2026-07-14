@@ -290,45 +290,69 @@ def _soft_band(x, lo=TOTAL_BAND[0], hi=TOTAL_BAND[1], k=3.0):
     return hi - _softplus(k * (hi - x1)) / k     # soft ceiling
 
 
-def _pen_asymmetry(payload):
-    """Which side gains in a bullpen-leverage game: the team whose OPPONENT has
-    the worse+tireder pen scores more. Returns (mult_a, mult_b) around a 1.14 mean."""
-    pen_home = _get(payload, "home_pen_fip", LG["fip"]) + 0.10 * (_get(payload, "home_pen_ip_last_3d", 3.0) - 3.0)
-    pen_away = _get(payload, "away_pen_fip", LG["fip"]) + 0.10 * (_get(payload, "away_pen_ip_last_3d", 3.0) - 3.0)
-    # team_a (away) attacks home pen; team_b (home) attacks away pen
-    tilt = _clamp((pen_home - pen_away) * 0.10, -0.12, 0.12)
-    return 1.14 + tilt, 1.14 - tilt
+def _strength_edges(payload, lam_a, lam_b):
+    """Composite AWAY-minus-HOME strength edge in ~[-1,1] built from REAL input
+    differentials already read by the engine (offense, starter SIERA, bullpen
+    FIP+fatigue, staff run-suppression, and the base-lambda gap). Positive = the
+    away team is the genuinely stronger side. Also returns the signed bullpen
+    edge used to tilt the bullpen regime. These DRIVE THE WEIGHTS of two fixed,
+    oppositely-leaning eruption regimes (below), so model_p reflects how much of
+    the probability mass sits on each side rather than the frozen sign of
+    lam_a-vs-lam_b."""
+    sp_away = _get(payload, "away_sp_siera", None) or _get(payload, "away_sp_xfip", LG["siera"])
+    sp_home = _get(payload, "home_sp_siera", None) or _get(payload, "home_sp_xfip", LG["siera"])
+    pen_home = _get(payload, "home_pen_fip", LG["fip"]) + 0.12 * (_get(payload, "home_pen_ip_last_3d", 3.0) - 3.0)
+    pen_away = _get(payload, "away_pen_fip", LG["fip"]) + 0.12 * (_get(payload, "away_pen_ip_last_3d", 3.0) - 3.0)
+    off_a = offense_mult(payload, "away")
+    off_b = offense_mult(payload, "home")
+    srm_home = staff_run_mult(payload, "home")   # suppresses AWAY runs; low = home staff good
+    srm_away = staff_run_mult(payload, "away")    # suppresses HOME runs; low = away staff good
+    d_off = _clamp((off_a - off_b) / 0.25, -1.0, 1.0)            # + away offense better
+    d_sp = _clamp((sp_home - sp_away) / 1.20, -1.0, 1.0)         # + away starter better
+    d_pen = _clamp((pen_home - pen_away) / 1.10, -1.0, 1.0)      # + home pen worse -> away edge
+    d_staff = _clamp((srm_home - srm_away) / 0.30, -1.0, 1.0)    # + away staff better
+    g = (lam_a - lam_b) / (lam_a + lam_b) if (lam_a + lam_b) > 0 else 0.0  # base run gap
+    edge_away = _clamp(0.9 * d_off + 0.7 * d_sp + 0.5 * d_pen + 0.5 * d_staff + 3.0 * g,
+                       -3.0, 3.0)
+    return edge_away, d_pen
 
 
 def build_scenarios(payload):
     lam_a, lam_b, env = base_lambdas(payload)
     sq, br, eo = _zsig(payload)
-    pen_a, pen_b = _pen_asymmetry(payload)
+    edge_away, d_pen = _strength_edges(payload, lam_a, lam_b)
+    pen_tilt = _clamp(0.20 * d_pen, -0.20, 0.20)
 
-    # Each scenario: (title, (mult_a, mult_b), affinity logit). Affinities are
-    # LINEAR in standardized causal signals -> softmax weights that vary with
-    # inputs. The bullpen path is ASYMMETRIC (can flip the winner); the others
-    # are causally distinct regimes, not mere magnitude rescalings.
+    # Regimes carry EXPLICIT, FIXED (ma, mb) multiplier pairs. The two eruption
+    # regimes are hard-asymmetric in OPPOSITE directions — one always favours the
+    # away team (1.24 / 0.76), one always favours home (0.76 / 1.24) — so each can
+    # flip the baseline winner on any game. Their AFFINITIES (hence weights) are
+    # driven by the composite strength edge: the stronger side's eruption carries
+    # more weight, but both retain a real weight floor, so model_p is a genuine
+    # blend that only approaches 0/1 when the teams are far apart. A composite
+    # edge (not a single narrow tilt) is what makes this cross a typical
+    # lam_a-vs-lam_b gap. K sets how sharply the edge maps to relative weight.
+    K = 1.25
     defs = [
-        ("Starters carry, quiet bullpens", (0.85, 0.85), 0.35 + 0.85 * sq - 0.30 * eo - 0.25 * br),
-        ("Baseline run environment",       (1.00, 1.00), 0.55),
-        ("Bullpen leverage swings late",   (pen_a, pen_b), 0.10 + 0.95 * br + 0.15 * eo),
-        ("Ballpark air fuels power",       (1.15, 1.15), -0.10 + 1.05 * eo - 0.20 * sq),
-        ("Cold, dense air smothers bats",  (0.80, 0.80), 0.05 - 1.00 * eo + 0.25 * sq),
+        # title,                          ma,               mb,               affinity, floor
+        ("Away bats break it open",       1.24,             0.76,             0.60 + K * edge_away + 0.45 * eo, 0.06),
+        ("Home bats break it open",       0.76,             1.24,             0.60 - K * edge_away + 0.45 * eo, 0.06),
+        ("Baseline run environment",      1.00,             1.00,             0.35,                            0.05),
+        ("Pitchers' duel, quiet bullpens",0.84,             0.84,             0.10 + 0.90 * sq - 0.60 * eo,    0.05),
+        ("Bullpen leverage swings late",  1.08 * (1 + pen_tilt), 1.08 * (1 - pen_tilt), 0.05 + 0.90 * br,     0.05),
     ]
-    # temperature keeps the mixture from collapsing onto one path on extreme
-    # slates; a small floor keeps every causal path live (no dead 0.0 weights).
-    TEMP, WFLOOR = 1.35, 0.02
-    logits = np.array([d[2] for d in defs], dtype=float) / TEMP
+    TEMP = 1.30
+    logits = np.array([d[3] for d in defs], dtype=float) / TEMP
     w = np.exp(logits - logits.max())
     w = w / w.sum()
-    w = np.maximum(w, WFLOOR)
+    floors = np.array([d[4] for d in defs], dtype=float)
+    w = np.maximum(w, floors)
     w = w / w.sum()
 
     scen = []
-    for (title, (ma, mb), _), wt in zip(defs, w):
-        ra = lam_a * ma
-        rb = lam_b * mb
+    for idx, ((title, ma, mb, _aff, _fl), wt) in enumerate(zip(defs, w)):
+        ra = _clamp(lam_a * ma, 0.0, 7.2)
+        rb = _clamp(lam_b * mb, 0.0, 7.2)
         # compress the scenario TOTAL smoothly into the band (strictly monotonic,
         # no truncation), rescaling both team runs proportionally so the winner
         # ratio and the sum stay consistent.
@@ -337,9 +361,14 @@ def build_scenarios(payload):
         if raw_tot > 0:
             ra *= comp / raw_tot
             rb *= comp / raw_tot
-        # strict winner (no ties): sign-stable nudge from the base lambdas
+        # strict winner (no ties): nudge toward this regime's OWN multiplier lean
+        # (ma vs mb), falling back to the base-lambda ordering, and finally an
+        # index split so a perfectly symmetric coin-flip game lands near 0.5.
         if abs(ra - rb) < 0.05:
-            nudge = 0.06 if lam_a >= lam_b else -0.06
+            direction = (ma - mb) if abs(ma - mb) > 1e-6 else (lam_a - lam_b)
+            if abs(direction) < 1e-9:
+                direction = 1.0 if idx % 2 == 0 else -1.0
+            nudge = 0.06 if direction >= 0 else -0.06
             ra += nudge / 2.0
             rb -= nudge / 2.0
         ra = round(max(ra, 0.0), 2)
